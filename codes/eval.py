@@ -1,18 +1,175 @@
-"""eval.py — 用訓練好的模型做推論與評估（待實作）
+"""eval.py — 用訓練好的模型做推論與評估
 
-老師的要求：
-- 載入驗證集和測試集，用訓練好的模型推論。
-- 在驗證集和測試集上計算評估指標，並報告、評論結果。
+用法：
+    python eval.py --ckpt runs/contour/best.pt --data_root <資料夾> --split val
+    python eval.py --ckpt runs/contour/best.pt --data_root <資料夾> --split val test --vis 30
 
-注意：
-- 推論時不能用到任何標註資訊（上屆在這裡出過錯）。
-- 所有圖都要算進去，不能提早停止。
-- 多物件時要能回報「找到幾個物件」。
+規則：
+- 推論完全不讀標註（後處理只吃模型輸出），標註只用來算分數。
+- 所有圖都算進去，不會提早停止。
+- 測試集只在最後才跑（要明確寫 --split test）；挑模型、調門檻一律用驗證集。
+
+指標的意思寫在 metrics.py 最上面。
 """
+import argparse
+import json
+import os
+import time
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from dataset import CocoCache, imwrite
+from metrics import Evaluator
+from model import build_model
+from postprocess import extract_contours, to_instances
+from visualize import panel
+
+# 後處理的預設值（門檻只用驗證集調）
+PP_DEFAULT = dict(t_fg=0.5, t_bd=0.5, conn=4, min_seed=8, min_area=64, max_grow=64, region_conn=8)
 
 
-def main():
-    raise NotImplementedError("尚未實作，見 README 的待辦事項")
+def load_checkpoint(path, device):
+    ck = torch.load(path, map_location=device, weights_only=False)
+    cfg = ck["cfg"]
+    model = build_model(cfg["mode"], cfg["backbone"], pretrained=False).to(device)
+    model.load_state_dict(ck["model"])
+    model.eval()
+    return model, cfg
+
+
+@torch.no_grad()
+def evaluate(model, loader, mode, device, pp, criterion=None, max_images=0, amp=True,
+             vis_dir=None, vis_n=0):
+    """跑完整個 loader。回傳 dict：有給 criterion 就含 loss，另含 metrics.py 的所有指標。
+
+    max_images > 0 時，物件層級的指標只算前 max_images 張（訓練中途省時間用），
+    損失還是算全部。
+    """
+    model.eval()
+    ev = Evaluator()
+    loss_sum, loss_n, seen, saved = 0.0, 0, 0, 0
+    for batch in loader:
+        x = batch["image"].to(device, non_blocking=True)
+        with torch.autocast(device.type, enabled=amp and device.type == "cuda"):
+            logits = model(x)
+        if criterion is not None:
+            loss, _ = criterion(logits, batch["target"].to(device), batch["valid"].to(device))
+            loss_sum += loss.item() * len(x)
+            loss_n += len(x)
+        if max_images and seen >= max_images:
+            continue
+        prob = torch.sigmoid(logits.float()).cpu().numpy()
+        inst = batch["inst"].numpy()
+        for i in range(len(x)):
+            if max_images and seen >= max_images:
+                break
+            lab = to_instances(prob[i], mode, **pp)
+            ev.update(inst[i], lab)
+            if vis_dir and saved < vis_n:
+                raw = loader.dataset.load_raw(seen)[0]
+                img = panel(raw, prob[i], extract_contours(lab), inst[i], mode)
+                imwrite(os.path.join(vis_dir, f"{batch['id'][i]}.jpg"), img)
+                saved += 1
+            seen += 1
+    out = ev.summary()
+    if criterion is not None:
+        out["loss"] = loss_sum / max(loss_n, 1)
+    return out
+
+
+@torch.no_grad()
+def measure_time(model, dataset, mode, device, pp, n=200, warmup=10, amp=True):
+    """一次一張，分開量「模型」和「後處理」各花多久（毫秒）。
+
+    模型時間含 sigmoid；後處理時間含「搬到 CPU、分出物件、取出輪廓」。
+    另外記錄輸出要存多少數字：輪廓要存的點數，對上遮罩要存的前景像素數。
+    """
+    model.eval()
+    t_net, t_post, n_pts, n_pix, n_obj = [], [], [], [], []
+    sync = torch.cuda.synchronize if device.type == "cuda" else (lambda: None)
+    for i in range(min(len(dataset), n + warmup)):
+        x = dataset[i]["image"][None].to(device)
+        sync()
+        t0 = time.perf_counter()
+        with torch.autocast(device.type, enabled=amp and device.type == "cuda"):
+            prob = torch.sigmoid(model(x).float())
+        sync()
+        t1 = time.perf_counter()
+        lab = to_instances(prob[0].cpu().numpy(), mode, **pp)
+        contours = extract_contours(lab)
+        t2 = time.perf_counter()
+        if i >= warmup:
+            t_net.append((t1 - t0) * 1e3)
+            t_post.append((t2 - t1) * 1e3)
+            n_pts.append(sum(len(c) for cs in contours for c in cs))
+            n_pix.append(int((lab > 0).sum()))
+            n_obj.append(len(contours))
+    return {
+        "time_images": len(t_net),
+        "net_ms": float(np.mean(t_net)), "post_ms": float(np.mean(t_post)),
+        "total_ms": float(np.mean(t_net) + np.mean(t_post)),
+        "contour_points_per_image": float(np.mean(n_pts)),
+        "mask_pixels_per_image": float(np.mean(n_pix)),
+        "objects_per_image": float(np.mean(n_obj)),
+    }
+
+
+SHOW = ["PQ", "F1@0.5", "P@0.5", "R@0.5", "SQ", "F1@0.75", "fgIoU", "bF1",
+        "count_mae", "count_acc", "count_bias", "count_mae_touch", "count_mae_apart",
+        "R@0.5_small", "R@0.5_medium", "R@0.5_large"]
+
+
+def print_metrics(title, m):
+    print(f"\n== {title}（{m['images']} 張圖，標註 {m['n_gt']} 個物件，預測 {m['n_pred']} 個）")
+    for k in SHOW:
+        print(f"  {k:<18}{m[k]:.4f}")
+    for k in ("net_ms", "post_ms", "total_ms", "contour_points_per_image", "mask_pixels_per_image"):
+        if k in m:
+            print(f"  {k:<26}{m[k]:.2f}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--data_root", required=True)
+    ap.add_argument("--split", nargs="+", default=["val"], choices=["val", "test"])
+    ap.add_argument("--limit", type=int, default=0, help="只用前幾張（0 = 全部）")
+    ap.add_argument("--bs", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--out", default="", help="結果存哪（預設和 ckpt 同資料夾）")
+    ap.add_argument("--vis", type=int, default=0, help="存幾張三連圖")
+    ap.add_argument("--time_n", type=int, default=200, help="用幾張圖量時間（0 = 不量）")
+    for k, v in PP_DEFAULT.items():
+        ap.add_argument(f"--{k}", type=type(v), default=None)
+    args = ap.parse_args(argv)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model, cfg = load_checkpoint(args.ckpt, device)
+    pp = dict(PP_DEFAULT, **cfg.get("pp", {}))
+    pp.update({k: getattr(args, k) for k in PP_DEFAULT if getattr(args, k) is not None})
+    out_dir = args.out or os.path.dirname(os.path.abspath(args.ckpt))
+    os.makedirs(out_dir, exist_ok=True)
+    print(f"模型 {args.ckpt}（{cfg['mode']}，{cfg['backbone']}，第 {cfg.get('epoch', '?')} 輪）")
+    print("後處理設定", pp)
+
+    results = {}
+    for split in args.split:
+        ds = CocoCache(args.data_root, split, cfg["neigh"], cfg["bd_width"], limit=args.limit)
+        dl = DataLoader(ds, batch_size=args.bs, shuffle=False, num_workers=args.workers)
+        vis_dir = os.path.join(out_dir, f"vis_{split}") if args.vis else None
+        if vis_dir:
+            os.makedirs(vis_dir, exist_ok=True)
+        m = evaluate(model, dl, cfg["mode"], device, pp, vis_dir=vis_dir, vis_n=args.vis)
+        if args.time_n:
+            m.update(measure_time(model, ds, cfg["mode"], device, pp, args.time_n))
+        m["pp"] = pp
+        print_metrics(split, m)
+        results[split] = m
+        with open(os.path.join(out_dir, f"metrics_{split}.json"), "w", encoding="utf-8") as f:
+            json.dump(m, f, indent=2, ensure_ascii=False)
+    return results
 
 
 if __name__ == "__main__":
