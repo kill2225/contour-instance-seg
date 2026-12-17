@@ -1,0 +1,29 @@
+# 資料集與模型檔不進版控（太大）
+data/
+datasets/
+train2017/
+val2017/
+annotations/
+*.pth
+*.pt
+*.ckpt
+ckpt*/
+runs/
+outputs/
+wandb/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# 系統與編輯器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# 上屆的程式只留在本機，不上傳
+reference/
