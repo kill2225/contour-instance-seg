@@ -116,6 +116,38 @@ def measure_time(model, dataset, mode, device, pp, n=200, warmup=10, amp=True):
     }
 
 
+@torch.no_grad()
+def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True):
+    """只用驗證集，試幾組後處理門檻，回傳 PQ 最高的那組。
+
+    試的是：邊界門檻 t_bd（多亮才算邊界）、種子最小面積 min_seed。
+    region 模式沒有邊界圖，只試前景門檻 t_fg。
+    """
+    model.eval()
+    probs, insts = [], []
+    for i in range(min(n, len(dataset))):
+        item = dataset[i]
+        with torch.autocast(device.type, enabled=amp and device.type == "cuda"):
+            p = torch.sigmoid(model(item["image"][None].to(device)).float())[0]
+        probs.append((p * 255).round().byte().cpu().numpy())  # 存成 0~255 省記憶體
+        insts.append(item["inst"].numpy())
+    if mode == "contour":
+        grid = [dict(t_bd=t, min_seed=s) for t in (0.3, 0.4, 0.5, 0.6, 0.7) for s in (4, 8, 16)]
+    else:
+        grid = [dict(t_fg=t) for t in (0.3, 0.4, 0.5, 0.6, 0.7)]
+    rows = []
+    for g in grid:
+        cur = dict(pp, **g)
+        ev = Evaluator()
+        for p, inst in zip(probs, insts):
+            ev.update(inst, to_instances(p.astype(np.float32) / 255.0, mode, **cur))
+        s = ev.summary()
+        rows.append(dict(g, PQ=s["PQ"], F1=s["F1@0.5"], count_mae=s["count_mae"]))
+        print("  ", rows[-1], flush=True)
+    best = max(rows, key=lambda r: r["PQ"])
+    return {k: best[k] for k in grid[0]}, rows
+
+
 SHOW = ["PQ", "F1@0.5", "P@0.5", "R@0.5", "SQ", "F1@0.75", "fgIoU", "bF1",
         "count_mae", "count_acc", "count_bias", "count_mae_touch", "count_mae_apart",
         "R@0.5_small", "R@0.5_medium", "R@0.5_large"]
@@ -141,6 +173,9 @@ def main(argv=None):
     ap.add_argument("--out", default="", help="結果存哪（預設和 ckpt 同資料夾）")
     ap.add_argument("--vis", type=int, default=0, help="存幾張三連圖")
     ap.add_argument("--time_n", type=int, default=200, help="用幾張圖量時間（0 = 不量）")
+    ap.add_argument("--tune", type=int, default=0,
+                    help="先用驗證集前幾張調後處理門檻，結果存成 pp_tuned.json（0 = 不調）")
+    ap.add_argument("--use_tuned", action="store_true", help="使用之前調好的 pp_tuned.json")
     for k, v in PP_DEFAULT.items():
         ap.add_argument(f"--{k}", type=type(v), default=None)
     args = ap.parse_args(argv)
@@ -148,10 +183,20 @@ def main(argv=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, cfg = load_checkpoint(args.ckpt, device)
     pp = dict(PP_DEFAULT, **cfg.get("pp", {}))
-    pp.update({k: getattr(args, k) for k in PP_DEFAULT if getattr(args, k) is not None})
     out_dir = args.out or os.path.dirname(os.path.abspath(args.ckpt))
     os.makedirs(out_dir, exist_ok=True)
+    tuned_path = os.path.join(out_dir, "pp_tuned.json")
     print(f"模型 {args.ckpt}（{cfg['mode']}，{cfg['backbone']}，第 {cfg.get('epoch', '?')} 輪）")
+    if args.tune:  # 門檻只用驗證集調，測試集不參與
+        print(f"用驗證集前 {args.tune} 張調後處理門檻：")
+        val_ds = CocoCache(args.data_root, "val", cfg["neigh"], cfg["bd_width"])
+        best, rows = tune_postprocess(model, val_ds, cfg["mode"], device, pp, args.tune)
+        with open(tuned_path, "w", encoding="utf-8") as f:
+            json.dump({"best": best, "grid": rows}, f, indent=2)
+        pp.update(best)
+    elif args.use_tuned:
+        pp.update(json.load(open(tuned_path, encoding="utf-8"))["best"])
+    pp.update({k: getattr(args, k) for k in PP_DEFAULT if getattr(args, k) is not None})
     print("後處理設定", pp)
 
     results = {}
