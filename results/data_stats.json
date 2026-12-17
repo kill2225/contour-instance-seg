@@ -1,0 +1,80 @@
+{
+  "train": {
+    "images": 10000,
+    "objects": 70492,
+    "objects_per_image_mean": 7.0492,
+    "objects_per_image_median": 4.0,
+    "objects_per_image_max": 54,
+    "count_hist": {
+      "0": 3,
+      "1": 1131,
+      "2": 1852,
+      "3-5": 2797,
+      "6-10": 1931,
+      ">10": 2286
+    },
+    "fg_ratio": 0.2962304382324219,
+    "boundary4_ratio": 0.011119406127929688,
+    "boundary8_ratio": 0.014025986862182618,
+    "boundary4_over_fg": 0.03753633892005865,
+    "boundary8_over_fg": 0.04734822979662155,
+    "neg_pos_ratio_boundary4": 88.45473887551539,
+    "touching_image_ratio": 0.7776,
+    "size_small": 0.39366169210690577,
+    "size_medium": 0.363800147534472,
+    "size_large": 0.24253816035862225,
+    "ignore_ratio": 0.00531642837524414
+  },
+  "val": {
+    "images": 2000,
+    "objects": 13904,
+    "objects_per_image_mean": 6.952,
+    "objects_per_image_median": 4.0,
+    "objects_per_image_max": 59,
+    "count_hist": {
+      "0": 0,
+      "1": 235,
+      "2": 349,
+      "3-5": 580,
+      "6-10": 390,
+      ">10": 446
+    },
+    "fg_ratio": 0.2928173198699951,
+    "boundary4_ratio": 0.010891950607299805,
+    "boundary8_ratio": 0.013772647857666015,
+    "boundary4_over_fg": 0.037197084558166185,
+    "boundary8_over_fg": 0.04703494951658183,
+    "neg_pos_ratio_boundary4": 90.27998050615014,
+    "touching_image_ratio": 0.7625,
+    "size_small": 0.3963607594936709,
+    "size_medium": 0.3624856156501726,
+    "size_large": 0.2411536248561565,
+    "ignore_ratio": 0.005782960891723633
+  },
+  "test": {
+    "images": 4952,
+    "objects": 34900,
+    "objects_per_image_mean": 7.0476575121163165,
+    "objects_per_image_median": 4.0,
+    "objects_per_image_max": 61,
+    "count_hist": {
+      "0": 1,
+      "1": 596,
+      "2": 950,
+      "3-5": 1270,
+      "6-10": 1002,
+      ">10": 1133
+    },
+    "fg_ratio": 0.30000250404986506,
+    "boundary4_ratio": 0.011118673161274012,
+    "boundary8_ratio": 0.014040450094589702,
+    "boundary4_over_fg": 0.03706193452113959,
+    "boundary8_over_fg": 0.046801109674257796,
+    "neg_pos_ratio_boundary4": 88.39223886660825,
+    "touching_image_ratio": 0.7701938610662359,
+    "size_small": 0.3911461318051576,
+    "size_medium": 0.3662750716332378,
+    "size_large": 0.24257879656160458,
+    "ignore_ratio": 0.006076912887647195
+  }
+}
