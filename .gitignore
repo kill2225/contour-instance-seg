@@ -37,3 +37,4 @@ slides/node_modules/
 slides/qa/
 slides/package-lock.json
 results/small_object/per_object_*.csv
+results/smallobj/*.log
