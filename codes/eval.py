@@ -143,7 +143,7 @@ def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True, verbose=
     """只用驗證集前 n 張，試幾組後處理門檻，回傳 PQ 最高的那組。
 
     12/18 審查後改成兩邊公平：
-    - contour：先在前景門檻 0.5 下試 邊界門檻 t_bd × 種子最小面積 min_seed（7 × 5 組），
+    - contour：先在前景門檻 0.5 下試 邊界門檻 t_bd × 種子最小面積 min_seed（7 × 7 組），
       再固定最好的那組，試前景門檻 t_fg（7 組）。門檻範圍 0.2–0.8（neon 建議放寬，
       因為邊界權重 1 或 20 的模型，最佳門檻會偏離 0.5）。
     - region ：前景門檻 t_fg（7 組）× 連通性 4／8，共 14 組。
@@ -177,8 +177,8 @@ def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True, verbose=
 
     ths = (0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8)
     if mode == "contour":
-        # 12/18：min_seed 原本最大試到 32，基準模型就選在 32（格點邊緣），所以加上 64。
-        best = run([dict(t_bd=t, min_seed=m) for t in ths for m in (4, 8, 16, 32, 64)], dict(pp, t_fg=0.5))
+        # 12/18：min_seed 原本最大試到 32，基準模型選在 32（格點邊緣）；加到 64 又全選 64，所以再加 128、256。
+        best = run([dict(t_bd=t, min_seed=m) for t in ths for m in (4, 8, 16, 32, 64, 128, 256)], dict(pp, t_fg=0.5))
         best.update(run([dict(best, t_fg=t) for t in ths], pp))
     elif pp.get("region_split", "none") == "distance":
         best = run([dict(t_fg=t, min_dist=d) for t in ths for d in (5, 10, 20)], pp)
