@@ -31,47 +31,47 @@
       "objects": 17
     }
   ],
-  "pipeline": "256061",
+  "pipeline": "282871",
   "examples": [
     {
-      "id": "256061",
-      "gt": 3,
-      "contour": 3,
-      "region": 2,
-      "pq_contour": 0.553,
-      "pq_region": 0.211
+      "id": "282871",
+      "gt": 4,
+      "contour": 4,
+      "region": 1,
+      "pq_contour": 0.822,
+      "pq_region": 0.204
     },
     {
       "id": "310140",
       "gt": 3,
       "contour": 4,
       "region": 2,
-      "pq_contour": 0.719,
+      "pq_contour": 0.705,
       "pq_region": 0.252
     },
     {
-      "id": "304735",
-      "gt": 8,
-      "contour": 7,
-      "region": 1,
-      "pq_contour": 0.409,
+      "id": "312233",
+      "gt": 4,
+      "contour": 4,
+      "region": 3,
+      "pq_contour": 0.404,
       "pq_region": 0.0
     },
     {
-      "id": "268656",
-      "gt": 8,
-      "contour": 7,
+      "id": "249549",
+      "gt": 11,
+      "contour": 12,
       "region": 3,
-      "pq_contour": 0.512,
-      "pq_region": 0.133
+      "pq_contour": 0.535,
+      "pq_region": 0.135
     }
   ],
   "rule": "驗證集第 501～900 張中，標註 3～12 個且有相黏、contour 數對或只差 1、contour PQ ≥ 0.4，依（contour PQ − region PQ）由大到小；流程圖用其中 contour 數得剛好對的第一張",
   "pp_contour": {
-    "t_fg": 0.5,
+    "t_fg": 0.6,
     "t_bd": 0.5,
     "conn": 4,
-    "min_seed": 16,
+    "min_seed": 32,
     "min_area": 64,
     "max_grow": 0,
     "region_conn": 8,

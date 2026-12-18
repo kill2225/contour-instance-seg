@@ -255,7 +255,7 @@ def main():
     ap.add_argument("--data_root", default=os.path.join(HERE, "..", "data", "coco_local"))
     ap.add_argument("--ckpt_dir", default=os.path.join(HERE, "..", "runs", "local"))
     ap.add_argument("--pp_dir", default=os.path.join(HERE, "..", "results"),
-                    help="從這裡讀調好的門檻（main_base/pp_tuned.json、main_region/pp_tuned.json）")
+                    help="從這裡讀調好的門檻（final/base/pp_tuned.json、final/region/pp_tuned.json）")
     ap.add_argument("--out", default=os.path.join(HERE, "fig"))
     ap.add_argument("--n_pick", type=int, default=400, help="從驗證集後段推論幾張來挑圖")
     args = ap.parse_args()
@@ -277,7 +277,7 @@ def main():
             pp.update(json.load(open(f, encoding="utf-8"))["best"])
         return pp
 
-    pp_c, pp_r = tuned("main_base", cfg_c), tuned("main_region", cfg_r)
+    pp_c, pp_r = tuned("final/base", cfg_c), tuned("final/region", cfg_r)
     ds = CocoCache(args.data_root, "val")
     idxs = list(range(500, min(500 + args.n_pick, len(ds))))  # 只用後段（前 500 張調過門檻）
     pc, pr = predict(mc, ds, idxs, device), predict(mr, ds, idxs, device)

@@ -53,13 +53,14 @@ const f3 = (v) => (v === undefined || v === null ? "—" : Number(v).toFixed(3))
 const f2 = (v) => (v === undefined || v === null ? "—" : Number(v).toFixed(2));
 const f1 = (v) => (v === undefined || v === null ? "—" : Number(v).toFixed(1));
 const pct = (v, d = 0) => (v === undefined || v === null ? "—" : (100 * v).toFixed(d) + "%");
-const signed = (v) => (v === undefined || v === null ? "—" : (v > 0 ? "多 " : "少 ") + Math.abs(v).toFixed(1));
+const signed = (v) => (v === undefined || v === null ? "—" : Math.abs(v) < 0.05 ? "約 0" : (v > 0 ? "多 " : "少 ") + Math.abs(v).toFixed(1));
 const get = (o, ...ks) => ks.reduce((a, k) => (a == null ? undefined : a[k]), o);
 
 const A = N.ablation, F = N.final, O = N.oracle, D = N.data;
-const best = F.aug_dice || F.base; // 目前最好的 contour 模型
-const bestName = F.aug_dice ? "contour＋資料增強" : "contour";
-const regionBest = F.aug_region || F.region;
+const best = F.base;          // 主比較：和 region 只差有沒有邊界圖
+const bestName = "contour";
+const regionBest = F.region;
+const B = N.before_fix || {};
 
 function content(title, section) {
   const s = pres.addSlide({ masterName: "CONTENT", sectionTitle: section });
@@ -100,8 +101,8 @@ pres.addSection({ title: "開場" });
   const rows = [
     [head("老師的意見"), head("我們的做法"), head("結果")],
     ["① 用輪廓、邊界圖當架構核心", "模型直接輸出邊界圖，用它把前景切成一個一個物件", "第 3–4 頁"],
-    ["② 邊界權重要放大，前景權重也要考慮", `邊界只佔 ${pct(get(D, "train", "boundary4_ratio"), 1)}（非邊界：邊界 ≈ ${Math.round(get(D, "train", "neg_pos_ratio_boundary4"))}:1）\n邊界權重 1／5／10／20、前景權重 1／2／3 都做消融`, "第 10 頁：權重是旋鈕，太小少算、太大多算"],
-    ["③ 消融：四鄰域、八鄰域", "邊界圖用兩種定義各訓練一次", `第 11 頁：四鄰域 PQ ${f3(get(A, "base", "PQ"))}，八鄰域 ${f3(get(A, "neigh8", "PQ"))}`],
+    ["② 邊界權重要放大，前景權重也要考慮", `邊界只佔 ${pct(get(D, "train", "boundary4_ratio"), 1)}（非邊界：邊界 ≈ ${Math.round(get(D, "train", "neg_pos_ratio_boundary4"))}:1）\n邊界權重 1／5／10／20、前景權重 1／2／3 都做消融`, "第 10 頁：不放大會少算 4 個；10 附近最好"],
+    ["③ 消融：四鄰域、八鄰域", "邊界圖用兩種定義各訓練一次", `第 11 頁：四鄰域 PQ ${f3(get(A, "base", "PQ"))}、八鄰域 ${f3(get(A, "neigh8", "PQ"))}，差不多`],
     ["④ 一張圖多個物件、重疊時的計數", `每張圖保留所有物件（平均 ${f1(get(D, "train", "objects_per_image_mean"))} 個）\n數「前景挖掉邊界後剩幾塊」`, `第 8 頁：每張平均 ${signed(get(regionBest, "count_bias"))} → ${signed(get(best, "count_bias"))} 個`],
   ];
   s.addTable(rows, Object.assign({}, tableStyle, { x: 0.6, y: 1.45, w: 12.1, colW: [3.4, 5.2, 3.5], rowH: [0.5, 0.95, 1.15, 0.95, 1.15] }));
@@ -142,7 +143,7 @@ pres.addSection({ title: "方法" });
     s.addText([{ text: h, options: { bold: true, fontSize: 17, breakLine: true } }, { text: b, options: { fontSize: 14.5, color: C.text2 } }],
       { isTextBox: true, x: 9.35, y, w: 3.5, h: 0.95, color: C.text1, valign: "top", margin: 0 });
   });
-  s.addNotes("這是驗證集一張真實的圖。②③是模型輸出；④前景挖掉邊界，兩隻大象中間那條白縫就是邊界圖切出來的；⑤每塊往外長，把挖掉的邊界還回去；⑥沿外圍走一圈就是輪廓。整個後處理都是課本的影像處理：門檻、連通元件、膨脹、輪廓追蹤，不讀任何標註。");
+  s.addNotes("這是驗證集一張真實的圖。②③是模型輸出；④前景挖掉邊界，前景圖上連成一片的幾張長椅，被邊界圖切成 4 塊；⑤每塊往外長，把挖掉的邊界還回去；⑥沿外圍走一圈就是輪廓。整個後處理都是課本的影像處理：門檻、連通元件、膨脹、輪廓追蹤，不讀任何標註。");
 }
 
 // ================================================================ 5 模型與損失
@@ -207,12 +208,12 @@ pres.addSection({ title: "結果" });
 // ================================================================ 8 主結果
 {
   const s = content("主結果：contour 分得開，但沒有比較快", "結果");
-  const models = [["region", F.region, ORANGE], ["region＋分水嶺", F.region_ws, "D98B5F"], ["contour", F.base, BLUE]];
-  if (F.aug_dice) models.push(["contour＋增強", F.aug_dice, NAVY]);
+  const models = [["region", F.region, ORANGE], ["region\n＋分水嶺", F.region_ws, "D98B5F"], ["contour", F.base, BLUE]];
+  if (F.aug_dice) models.push(["contour\n＋增強", F.aug_dice, NAVY]);
   const ok = models.filter((m) => m[1]);
   s.addChart(pres.charts.BAR, [{ name: "PQ", labels: ok.map((m) => m[0]), values: ok.map((m) => m[1].PQ) }], Object.assign({}, chartBase, {
     x: 0.6, y: 1.35, w: 5.2, h: 5.45, barDir: "col", title: "PQ（驗證集，越高越好）", chartColors: ok.map((m) => m[2]),
-    valAxisMinVal: 0, dataLabelFormatCode: "0.000", valAxisLabelFormatCode: "0.00", catAxisLabelFontSize: 12,
+    valAxisMinVal: 0, dataLabelFormatCode: "0.000", valAxisLabelFormatCode: "0.00", catAxisLabelFontSize: 12, catAxisLabelRotate: 0,
   }));
   const r = [[head(""), ...ok.map((m) => head(m[0]))],
     ["PQ", ...ok.map((m) => f3(m[1].PQ))],
@@ -227,14 +228,14 @@ pres.addSection({ title: "結果" });
   const skip = get(F, "base", "skipped_first");
   textBox(s, [{ text: skip ? `報分用驗證集後 ${(2000 - skip).toLocaleString()} 張（前 ${skip} 張只用來挑輪、調門檻）` : "注意：這版的門檻和報分用了同一批驗證圖（修正中）", options: { color: C.text2 } }], { x: 6.0, y: 5.6, w: 6.75, h: 0.4, fontSize: 12 });
   textBox(s, [{ text: "contour 的優勢在「分得開」，不在「快」：模型時間差不多，多花在後處理", options: { bold: true, color: C.accent1 } }], { x: 6.0, y: 6.05, w: 6.75, h: 0.75, fontSize: 15 });
-  s.addNotes("主結果。PQ 是一個同時看『找不找得到』和『畫得準不準』的分數。contour 比 region 高，找到的物件也多很多。\n計數：region 每張少算 4 個以上，相黏的分不開；contour 反而多算一點，因為有些物件被切碎。\n我們也加了課本的傳統做法：前景做距離轉換再分水嶺，當作第二個對照組，看學出來的邊界是不是比手工的切法好。\n速度要老實講：兩個模型本身時間差不多，contour 的後處理比較久，所以總時間沒有比較快。題目問的『更有效率』，在我們的設計裡答案是：分割品質比較好，但不是比較快。");
+  s.addNotes("主結果。PQ 是一個同時看『找不找得到』和『畫得準不準』的分數。contour 比 region 高，找到的物件也多很多。\n計數：region 每張少算 4 個以上，相黏的分不開；contour 只少算約半個。\n我們也加了課本的傳統做法：前景做距離轉換再分水嶺，當第二個對照組。它的總數接近正確，但切的位置不對（一個物件切成好幾塊、相黏的又沒切開），PQ 反而比 region 更低，而且最慢。這說明學出來的邊界比手工切法好。\n速度要老實講：兩個模型本身時間差不多，contour 的後處理比較久，所以總時間沒有比較快。題目問的『更有效率』，在我們的設計裡答案是：分割品質比較好，但不是比較快。");
 }
 
 // ================================================================ 9 示意圖
 {
   const s = content("同一張圖：標註、region、contour", "結果");
   s.addImage({ path: FIG("examples.png"), x: 0.6, y: 1.3, w: 7.66, h: 5.5, objectName: "examples figure" });
-  card(s, 8.55, 1.35, 4.2, 1.7, "region：黏在一起就當成一個", "上下兩台微波爐、疊在一起的人都被圈成一塊", ORANGE, "region note");
+  card(s, 8.55, 1.35, 4.2, 1.7, "region：黏在一起就當成一個", "上下兩台微波爐、整盒甜甜圈都被圈成幾大塊", ORANGE, "region note");
   card(s, 8.55, 3.25, 4.2, 1.7, "contour：邊界線切開它們", "數量接近標註，邊界也比較貼", BLUE, "contour note");
   card(s, 8.55, 5.15, 4.2, 1.7, "還沒解決的", `小物件常被邊界吃光（只找到 ${pct(get(best, "R@0.5_small"), 0)}）`, NAVY, "remaining note");
   s.addNotes("挑圖的規則寫在 slides/fig/picked.json：驗證集後段、有相黏物件、contour 數對或只差一個的圖裡，選兩邊差最多的。所以這三張是 contour 表現好的例子，不是平均。\n共同的問題是小物件：邊界線有 2 到 4 像素寬，小物件挖掉邊界就沒有內部了。");
@@ -243,7 +244,7 @@ pres.addSection({ title: "結果" });
 // ================================================================ 10 消融：邊界權重
 pres.addSection({ title: "消融" });
 {
-  const s = content("消融 1：邊界權重是一個旋鈕", "消融");
+  const s = content("消融 1：邊界權重要放大，但 10 就夠", "消融");
   const ks = ["wbd1", "wbd5", "base", "wbd20"];
   const lab = ["1", "5", "10", "20"];
   const bias = ks.map((k) => get(A, k, "count_bias"));
@@ -259,11 +260,11 @@ pres.addSection({ title: "消融" });
     catAxisTitleColor: "4A5568", catAxisTitleFontSize: 12, catAxisTitleFontFace: "+mn-lt",
   }));
   textBox(s, [
-    { text: "權重太小：邊界畫不出來，相黏的分不開 → 少算（權重 1 時和 region 幾乎一樣）", options: { bullet: true, breakLine: true } },
-    { text: "權重太大：到處都是邊界，物件被切碎 → 多算", options: { bullet: true, breakLine: true } },
-    { text: "回應老師：邊界權重要放大，但不是越大越好；10 附近剛好平衡", options: { bullet: true, bold: true, color: C.accent1 } },
+    { text: `權重 1（不放大）：邊界畫不出來，相黏的分不開 → 每張${signed(bias[0])}個，和 region（${signed(get(A, "region", "count_bias"))}）幾乎一樣`, options: { bullet: true, breakLine: true } },
+    { text: `權重 5 → 10：少算從 ${f1(-bias[1])} 個降到 ${f1(-bias[2])} 個，PQ 最高`, options: { bullet: true, breakLine: true } },
+    { text: "回應老師：邊界權重一定要放大，但 20 沒有更好（PQ 反而下降）", options: { bullet: true, bold: true, color: C.accent1 } },
   ], { x: 0.6, y: 5.75, w: 12.1, h: 1.3, fontSize: 15 });
-  s.addNotes("這是我們覺得最有意思的結果。邊界權重從 1 調到 20，計數從少算變成多算，像一個旋鈕。權重 1 等於沒放大，模型幾乎畫不出邊界，結果和 region 一樣少算 4 個；權重 20，到處都是邊界，物件被切碎，多算 5 個以上。10 附近剛好平衡，PQ 最高。\n每組都用驗證集前 500 張各自調門檻，再用後 1,500 張報分，避免『只是剛好對準 0.5 門檻』。");
+  s.addNotes("老師說邊界權重要放大，這頁是證據。權重 1 等於沒放大，模型幾乎畫不出邊界，結果和 region 一樣每張少算 4 個；放大到 5、10，少算的數量一路下降，PQ 在 10 最高；20 沒有更好，PQ 反而掉。所以要放大，但不是越大越好。\n每組都用驗證集前 500 張各自調門檻，再用後 1,500 張報分，避免『只是剛好對準 0.5 門檻』。");
 }
 
 // ================================================================ 11 消融：其他
@@ -271,7 +272,7 @@ pres.addSection({ title: "消融" });
   const s = content("消融 2：鄰域、前景權重、損失、資料增強", "消融");
   const row = (k, name, what) => [name, what, f3(get(A, k, "PQ")), f3(get(A, k, "bF1")), signed(get(A, k, "count_bias"))];
   const rows = [[head("組別"), head("改了什麼"), head("PQ"), head("邊界 F1"), head("每張多／少算")],
-    row("base", "基準", "四鄰域、邊界權重 10、前景權重 1"),
+    row("base", "基準", "四鄰域、邊界 ×10、前景 ×1"),
     row("neigh8", "八鄰域", "邊界定義連斜角也看"),
     row("width2", "邊界加粗", "邊界線 2 格粗"),
     row("wfg2", "前景權重 2", "前景正樣本 ×2"),
@@ -280,11 +281,11 @@ pres.addSection({ title: "消融" });
     row("base+conn8", "八連通", "內部做連通元件用八連通（不用重訓）")];
   if (A.aug_dice) rows.push(row("aug_dice", "增強＋Dice", "隨機縮放裁切＋顏色抖動"));
   s.addTable(rows, Object.assign({}, tableStyle, { x: 0.6, y: 1.35, w: 8.0, colW: [1.5, 2.85, 0.95, 1.1, 1.6], fontSize: 13, rowH: 0.48 }));
-  card(s, 8.9, 1.35, 3.85, 1.7, "四鄰域比八鄰域好", "八鄰域邊界厚，物件被切碎、多算；加粗也是同樣原因", BLUE, "neighbor finding");
+  card(s, 8.9, 1.35, 3.85, 1.7, "四鄰域、八鄰域差不多", `PQ ${f3(get(A, "base", "PQ"))} 對 ${f3(get(A, "neigh8", "PQ"))}，差距在誤差內；上限檢查四鄰域略高`, BLUE, "neighbor finding");
   card(s, 8.9, 3.25, 3.85, 1.7, "前景權重放大反而變差", "前景佔 30%，本來就不少；放大只讓物件長胖、黏在一起", ORANGE, "fg finding");
-  card(s, 8.9, 5.15, 3.85, 1.7, "Dice 有幫助", "直接看邊界重疊多少，不怕背景多", NAVY, "dice finding");
+  card(s, 8.9, 5.15, 3.85, 1.7, "加粗、Dice 略好；增強沒幫助", `都高約 ${f3(get(A, "dice", "PQ") - get(A, "base", "PQ"))}；加了資料增強是 ${f3(get(A, "aug_dice", "PQ"))}`, NAVY, "dice finding");
   textBox(s, [{ text: "每組只訓練一次，差距小於約 0.01 的不一定是真的差別", options: { color: C.text2 } }], { x: 0.6, y: 6.6, w: 8, h: 0.4, fontSize: 12 });
-  s.addNotes("老師要的四鄰域對八鄰域：四鄰域比較好，八鄰域的邊界比較厚，物件容易被切碎。這和上限檢查的方向一致。\n前景權重：老師也提醒要考慮，我們試了 2 和 3，反而變差。前景佔整張圖 30%，不像邊界那麼少，放大只會讓物件長胖。\n加 Dice 最好。每組只跑一次，差距很小的我們不下結論。");
+  s.addNotes("老師要的四鄰域對八鄰域：兩者差不多，差距在一次訓練的誤差內。上限檢查四鄰域略高一點，因為八鄰域邊界比較厚，小物件容易被吃掉。\n前景權重：老師也提醒要考慮，我們試了 2 和 3，反而變差。前景佔整張圖 30%，不像邊界那麼少，不需要放大。\n邊界加粗、加 Dice 略好，資料增強沒有幫助。每組只跑一次，差距小於 0.01 的我們不下結論。");
 }
 
 // ================================================================ 12 遇到的問題
@@ -292,16 +293,16 @@ pres.addSection({ title: "問題與下一步" });
 {
   const s = content("實作與實驗上遇到的問題", "問題與下一步");
   const items = [
-    ["後處理的 bug", "「長回去」原本最多 64 步，長不滿的前景被多算成新物件。請兩個外部 AI 模型交叉審查程式時抓到，已修正並重評。", BLUE],
+    ["後處理的 bug", `「長回去」原本最多 64 步，長不滿的前景被多算成新物件。兩個外部 AI 交叉審查時都抓到。修正後 PQ ${f3(get(B, "base", "PQ"))} → ${f3(get(F, "base", "PQ"))}，每張從${signed(get(B, "base", "count_bias"))} 個變成${signed(get(F, "base", "count_bias"))} 個。`, BLUE],
     ["評分公不公平", "原本調門檻和報分用同一批驗證圖，消融也都用固定門檻 0.5。改成前 500 張調、後 1,500 張報分，每組各自調。", BLUE],
-    ["過擬合", "驗證損失第 6 輪後就上升，但 PQ 還在變好。原本只有左右翻轉，加了縮放裁切和顏色抖動。", ORANGE],
-    ["沒有比較快", "模型時間差不多，contour 後處理多花幾毫秒。題目問的『更有效率』，我們的答案是分割更好、不是更快。", ORANGE],
+    ["過擬合", `驗證損失第 6 輪後就上升。加了縮放裁切和顏色抖動重訓，PQ 沒有變好（${f3(get(A, "dice", "PQ"))} → ${f3(get(A, "aug_dice", "PQ"))}），還要找別的原因。`, ORANGE],
+    ["沒有比較快", `模型都約 ${Math.round(get(F, "base", "net_ms"))} ms；後處理 contour ${f1(get(F, "base", "post_ms"))} ms、region ${f1(get(F, "region", "post_ms"))} ms。題目問的「更有效率」，我們的答案是分割更好、不是更快。`, ORANGE],
   ];
   items.forEach(([h, b, col], i) => {
     const x = 0.6 + (i % 2) * 6.15, y = 1.4 + Math.floor(i / 2) * 2.75;
     card(s, x, y, 5.95, 2.45, h, b, col, `issue ${i + 1}`);
   });
-  s.addNotes("Part II 要報告實作和實驗上的問題，這是四個主要的。\n第一個是真的 bug：把挖掉的邊界長回去時，我們原本限制最多長 64 步，邊界帶寬的地方長不滿，剩下的前景被當成新物件，造成多算。這是我們把程式交給兩個不同的外部 AI 模型交叉審查時，兩邊都獨立抓到的。\n第二是公平性：門檻要用驗證集調，但調和報分不能用同一批圖。\n第三是過擬合；第四是速度，老實說沒有比較快。");
+  s.addNotes("Part II 要報告實作和實驗上的問題，這是四個主要的。\n第一個是真的 bug：把挖掉的邊界長回去時，我們原本限制最多長 64 步，邊界帶寬的地方長不滿，剩下的前景被當成新物件，造成多算。這是我們把程式交給兩個不同的外部 AI 模型交叉審查時，兩邊都獨立抓到的。\n第二是公平性：門檻要用驗證集調，但調和報分不能用同一批圖。\n修正後 contour 從多算變成略為少算，PQ 也提高，前一版的「多算」主要是這個 bug 造成的。\n第三是過擬合，加了資料增強沒有改善；第四是速度，老實說沒有比較快。");
 }
 
 // ================================================================ 13 結論
@@ -310,7 +311,7 @@ pres.addSection({ title: "問題與下一步" });
   s.addText("結論與下一步", { placeholder: "kicker" });
   s.addText("邊界圖讓模型分得開相黏的物件", { placeholder: "title" });
   s.addText([
-    { text: `PQ：region ${f3(get(regionBest, "PQ"))} → ${bestName} ${f3(get(best, "PQ"))}；計數從少算變成接近正確`, options: { bullet: true, breakLine: true } },
+    { text: `PQ：region ${f3(get(regionBest, "PQ"))} → ${bestName} ${f3(get(best, "PQ"))}；每張${signed(get(regionBest, "count_bias"))}個 → ${signed(get(best, "count_bias"))}個`, options: { bullet: true, breakLine: true } },
     { text: "下一步：測試集最終結果、小物件（中心點種子）、後處理加速", options: { bullet: true } },
   ], { placeholder: "body" });
   s.addNotes("結論：邊界圖讓模型分得開相黏的物件，這是只有前景圖做不到的；代價是後處理多幾毫秒。\n1/6 之前：跑一次測試集當最終成績；小物件被邊界吃掉的問題，考慮 Part I 提過的方案 B，加中心點當種子；後處理改成一次到位，把時間壓下來。以上，謝謝。");

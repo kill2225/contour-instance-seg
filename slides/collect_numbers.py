@@ -68,6 +68,12 @@ def main():
         if m is not None:
             final[name + tag] = dict(pick(m, KEYS), **pick(m, TIME), source=src, skipped_first=m.get("skipped_first", 0))
     out["final"] = final
+    before = {}
+    for name in ("base", "region"):
+        m, src = load(f"main_{name}/metrics_val.json")
+        if m is not None:
+            before[name] = dict(pick(m, KEYS), source=src)
+    out["before_fix"] = before   # 審查修正前（64 步上限、調參和報分同一批圖）
     json.dump(out, open(os.path.join(HERE, "numbers.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
     print(json.dumps(out["source"], ensure_ascii=False))
     print("final:", {k: (round(v["PQ"], 3), v["source"]) for k, v in final.items()})
