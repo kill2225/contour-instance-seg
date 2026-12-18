@@ -255,7 +255,7 @@ def main():
     ap.add_argument("--data_root", default=os.path.join(HERE, "..", "data", "coco_local"))
     ap.add_argument("--ckpt_dir", default=os.path.join(HERE, "..", "runs", "local"))
     ap.add_argument("--pp_dir", default=os.path.join(HERE, "..", "results"),
-                    help="從這裡讀調好的門檻（final/base/pp_tuned.json、final/region/pp_tuned.json）")
+                    help="從這裡讀調好的門檻（final_v3/、找不到退回 final/ 的 base、region pp_tuned.json）")
     ap.add_argument("--out", default=os.path.join(HERE, "fig"))
     ap.add_argument("--n_pick", type=int, default=400, help="從驗證集後段推論幾張來挑圖")
     args = ap.parse_args()
@@ -272,9 +272,11 @@ def main():
 
     def tuned(name, cfg):
         pp = dict(PP_DEFAULT, **cfg.get("pp", {}))
-        f = os.path.join(args.pp_dir, name, "pp_tuned.json")
-        if os.path.exists(f):
-            pp.update(json.load(open(f, encoding="utf-8"))["best"])
+        for d in (name.replace("final/", "final_v3/"), name):   # 先用新格點（種子上限 256）調的門檻
+            f = os.path.join(args.pp_dir, d, "pp_tuned.json")
+            if os.path.exists(f):
+                pp.update(json.load(open(f, encoding="utf-8"))["best"])
+                break
         return pp
 
     pp_c, pp_r = tuned("final/base", cfg_c), tuned("final/region", cfg_r)

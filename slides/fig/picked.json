@@ -44,26 +44,26 @@
     {
       "id": "310140",
       "gt": 3,
-      "contour": 4,
+      "contour": 3,
       "region": 2,
-      "pq_contour": 0.705,
+      "pq_contour": 0.823,
       "pq_region": 0.252
-    },
-    {
-      "id": "312233",
-      "gt": 4,
-      "contour": 4,
-      "region": 3,
-      "pq_contour": 0.404,
-      "pq_region": 0.0
     },
     {
       "id": "249549",
       "gt": 11,
-      "contour": 12,
+      "contour": 11,
       "region": 3,
-      "pq_contour": 0.535,
+      "pq_contour": 0.559,
       "pq_region": 0.135
+    },
+    {
+      "id": "298981",
+      "gt": 3,
+      "contour": 4,
+      "region": 1,
+      "pq_contour": 0.419,
+      "pq_region": 0.0
     }
   ],
   "rule": "驗證集第 501～900 張中，標註 3～12 個且有相黏、contour 數對或只差 1、contour PQ ≥ 0.4，依（contour PQ − region PQ）由大到小；流程圖用其中 contour 數得剛好對的第一張",
@@ -71,7 +71,7 @@
     "t_fg": 0.6,
     "t_bd": 0.5,
     "conn": 4,
-    "min_seed": 32,
+    "min_seed": 256,
     "min_area": 64,
     "max_grow": 0,
     "region_conn": 8,
