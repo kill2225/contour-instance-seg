@@ -52,7 +52,7 @@ TRAIN_RUNS = {
 # 只改後處理：(名稱, 用哪個模型, 連通性)
 POST_RUNS = [("base", 4), ("base", 8), ("neigh8", 4), ("neigh8", 8)]
 
-COLS = ["PQ", "F1@0.5", "SQ", "bF1", "fgIoU", "count_mae", "count_bias", "count_mae_touch", "count_mae_apart"]
+COLS = ["PQ", "F1@0.5", "SQ", "bF1", "fgIoU", "mIoU_largest", "mIoU_obj", "count_mae", "count_bias", "count_mae_touch", "count_mae_apart"]
 
 
 def train_all(args, names):
@@ -165,7 +165,8 @@ def main(argv=None):
         raise SystemExit(f"沒有這些組別：{unknown}，可用的有 {list(TRAIN_RUNS)}")
     if not args.table_only:
         train_all(args, names)
-    write_table(args, eval_all(args, list(TRAIN_RUNS) if args.table_only else names))
+    # --table_only 加 --only：只評估這幾組（可以分好幾個程序平行跑，最後再不加 --only 整理一次表格）
+    write_table(args, eval_all(args, (args.only or list(TRAIN_RUNS)) if args.table_only else names))
 
 
 if __name__ == "__main__":

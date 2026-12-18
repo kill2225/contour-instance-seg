@@ -13,6 +13,10 @@
    - count_mae：平均差幾個；count_acc：完全答對的比例；count_bias：平均多算（正）或少算（負）。
    - 另外把圖分成「有相黏物件」和「沒有相黏物件」兩組分開看。
 4. 依物件大小看 R：小（< 32²）、中、大（> 96²），單位是 512×512 圖上的像素。
+5. 和 Part I 對照的平均 IoU（12/18 加）：
+   - mIoU_largest：每張圖只看最大的那個標註物件，找和它 IoU 最高的預測物件，沒有就算 0，再對所有圖平均。
+     Part I 每張圖只取最大物件、算遮罩 IoU 再平均，這個最接近 Part I 簡報的「平均 IoU」。
+   - mIoU_obj：同樣做法，但每個標註物件都算（小物件也算），再對所有物件平均。
 """
 import cv2
 import numpy as np
@@ -58,6 +62,8 @@ class Evaluator:
         self.count_err, self.touch = [], []
         self.size_gt = np.zeros(3, np.int64)
         self.size_tp = np.zeros(3, np.int64)
+        self.obj_iou_sum = 0.0
+        self.largest_iou = []
 
     def update(self, gt_raw, pred_raw):
         """gt_raw：標註的編號圖（含 IGNORE）；pred_raw：預測的編號圖。"""
@@ -113,6 +119,10 @@ class Evaluator:
                 self.tp[t] += int(hit.sum())
                 self.iou_sum[t] += float(best[hit].sum())
             self.size_tp += np.bincount(size_bin[best > 0.5], minlength=3)
+        if g > 0:  # 和 Part I 對照的平均 IoU：沒有預測就算 0
+            best_any = iou.max(1) if p > 0 else np.zeros(g)
+            self.obj_iou_sum += float(best_any.sum())
+            self.largest_iou.append(float(best_any[int(np.argmax(area_g))]))
 
         fg_g, fg_p = gt > 0, pred > 0
         self.fg_inter += int((fg_g & fg_p).sum())
@@ -140,6 +150,8 @@ class Evaluator:
                 r["SQ"] = self.iou_sum[t] / max(tp, 1)
                 r["PQ"] = self.iou_sum[t] / max(tp + 0.5 * fp + 0.5 * fn, 1e-9)
         r["fgIoU"] = self.fg_inter / max(self.fg_union, 1)
+        r["mIoU_obj"] = self.obj_iou_sum / max(self.n_gt, 1)
+        r["mIoU_largest"] = float(np.mean(self.largest_iou)) if self.largest_iou else 0.0
         bp = self.b_hit_p / max(self.b_n_p, 1)
         br = self.b_hit_g / max(self.b_n_g, 1)
         r["bP"], r["bR"], r["bF1"] = bp, br, 2 * bp * br / max(bp + br, 1e-9)

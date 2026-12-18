@@ -187,7 +187,7 @@ def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True, verbose=
     return best, rows
 
 
-SHOW = ["PQ", "F1@0.5", "P@0.5", "R@0.5", "SQ", "F1@0.75", "fgIoU", "bF1",
+SHOW = ["PQ", "F1@0.5", "P@0.5", "R@0.5", "SQ", "F1@0.75", "fgIoU", "mIoU_largest", "mIoU_obj", "bF1",
         "count_mae", "count_acc", "count_bias", "count_mae_touch", "count_mae_apart",
         "R@0.5_small", "R@0.5_medium", "R@0.5_large"]
 
