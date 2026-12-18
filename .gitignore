@@ -27,3 +27,7 @@ Thumbs.db
 
 # 上屆的程式只留在本機，不上傳
 reference/
+
+# 示意圖太多，只留在本機（挑過的放 results/samples/）
+results/*/vis_val/
+results/*/vis_test/
