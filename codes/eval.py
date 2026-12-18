@@ -31,6 +31,24 @@ PP_DEFAULT = dict(t_fg=0.5, t_bd=0.5, conn=4, min_seed=8, min_area=64, max_grow=
                   region_split="none", min_dist=10)
 
 
+def labels_for(prob, mode, pp, gt_shape):
+    """後處理，並把結果對齊標註的大小。
+
+    門檻裡的面積（min_seed、min_area）一律用 512 圖的像素數表示。模型在比較大的圖上推論時
+    （640 版），面積照比例放大；分完物件再用最近鄰縮回標註的大小，和 512 的標註比。
+    """
+    h, w = prob.shape[-2:]
+    f = (h * w) / (gt_shape[0] * gt_shape[1])
+    if f != 1:
+        pp = dict(pp, min_seed=max(1, round(pp["min_seed"] * f)), min_area=round(pp["min_area"] * f))
+    lab = to_instances(prob, mode, **pp)
+    if lab.shape != tuple(gt_shape):
+        ry = ((np.arange(gt_shape[0]) + 0.5) * h / gt_shape[0]).astype(int)  # 對齊像素中心
+        rx = ((np.arange(gt_shape[1]) + 0.5) * w / gt_shape[1]).astype(int)
+        lab = lab[ry][:, rx]
+    return lab
+
+
 def load_checkpoint(path, device):
     ck = torch.load(path, map_location=device, weights_only=False)
     cfg = ck["cfg"]
@@ -68,9 +86,9 @@ def evaluate(model, loader, mode, device, pp, criterion=None, max_images=0, amp=
         for i in range(len(x)):
             if max_images and seen >= max_images:
                 break
-            lab = to_instances(prob[i], mode, **pp)
+            lab = labels_for(prob[i], mode, pp, inst[i].shape)
             ev.update(inst[i], lab)
-            if vis_dir and saved < vis_n:
+            if vis_dir and saved < vis_n and lab.shape == prob[i].shape[-2:]:
                 raw = loader.dataset.load_raw(seen)[0]
                 img = panel(raw, prob[i], extract_contours(lab), inst[i], mode)
                 imwrite(os.path.join(vis_dir, f"{batch['id'][i]}.jpg"), img)
@@ -100,7 +118,8 @@ def measure_time(model, dataset, mode, device, pp, n=200, warmup=10, amp=True):
             prob = torch.sigmoid(model(x).float())
         sync()
         t1 = time.perf_counter()
-        lab = to_instances(prob[0].cpu().numpy(), mode, **pp)
+        p = prob[0].cpu().numpy()
+        lab = labels_for(p, mode, pp, p.shape[-2:])  # 計時不含縮回 512，只放大面積門檻
         contours = extract_contours(lab)
         t2 = time.perf_counter()
         if i >= warmup:
@@ -124,7 +143,7 @@ def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True, verbose=
     """只用驗證集前 n 張，試幾組後處理門檻，回傳 PQ 最高的那組。
 
     12/18 審查後改成兩邊公平：
-    - contour：先在前景門檻 0.5 下試 邊界門檻 t_bd × 種子最小面積 min_seed（7 × 4 組），
+    - contour：先在前景門檻 0.5 下試 邊界門檻 t_bd × 種子最小面積 min_seed（7 × 5 組），
       再固定最好的那組，試前景門檻 t_fg（7 組）。門檻範圍 0.2–0.8（neon 建議放寬，
       因為邊界權重 1 或 20 的模型，最佳門檻會偏離 0.5）。
     - region ：前景門檻 t_fg（7 組）× 連通性 4／8，共 14 組。
@@ -147,7 +166,7 @@ def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True, verbose=
             cur = dict(base, **g)
             ev = Evaluator()
             for p, inst in zip(probs, insts):
-                ev.update(inst, to_instances(p.astype(np.float32) / 255.0, mode, **cur))
+                ev.update(inst, labels_for(p.astype(np.float32) / 255.0, mode, cur, inst.shape))
             s = ev.summary()
             rows.append(dict(g, PQ=s["PQ"], F1=s["F1@0.5"], count_mae=s["count_mae"]))
             if verbose:
@@ -158,7 +177,8 @@ def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True, verbose=
 
     ths = (0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8)
     if mode == "contour":
-        best = run([dict(t_bd=t, min_seed=m) for t in ths for m in (4, 8, 16, 32)], dict(pp, t_fg=0.5))
+        # 12/18：min_seed 原本最大試到 32，基準模型就選在 32（格點邊緣），所以加上 64。
+        best = run([dict(t_bd=t, min_seed=m) for t in ths for m in (4, 8, 16, 32, 64)], dict(pp, t_fg=0.5))
         best.update(run([dict(best, t_fg=t) for t in ths], pp))
     elif pp.get("region_split", "none") == "distance":
         best = run([dict(t_fg=t, min_dist=d) for t in ths for d in (5, 10, 20)], pp)
@@ -209,12 +229,13 @@ def main(argv=None):
     out_dir = args.out or os.path.dirname(os.path.abspath(args.ckpt))
     os.makedirs(out_dir, exist_ok=True)
     tag = f"_{args.tag}" if args.tag else ""
+    cache_kw = dict(cache=cfg.get("cache", "cache"), gt_cache="cache")  # 640 的模型也用 512 的標註打分
     tuned_path = os.path.join(out_dir, f"pp_tuned{tag}.json")
     print(f"模型 {args.ckpt}（{cfg['mode']}，{cfg['backbone']}，第 {cfg.get('epoch', '?')} 輪）")
     pp.update({k: getattr(args, k) for k in PP_DEFAULT if getattr(args, k) is not None})
     if args.tune:  # 門檻只用驗證集調，測試集不參與
         print(f"用驗證集前 {args.tune} 張調後處理門檻：")
-        val_ds = CocoCache(args.data_root, "val", cfg["neigh"], cfg["bd_width"])
+        val_ds = CocoCache(args.data_root, "val", cfg["neigh"], cfg["bd_width"], **cache_kw)
         best, rows = tune_postprocess(model, val_ds, cfg["mode"], device, pp, args.tune)
         with open(tuned_path, "w", encoding="utf-8") as f:
             json.dump({"best": best, "grid": rows}, f, indent=2)
@@ -228,7 +249,7 @@ def main(argv=None):
     results = {}
     for split in args.split:
         skip = holdout if split == "val" else 0
-        ds = CocoCache(args.data_root, split, cfg["neigh"], cfg["bd_width"], limit=args.limit, offset=skip)
+        ds = CocoCache(args.data_root, split, cfg["neigh"], cfg["bd_width"], limit=args.limit, offset=skip, **cache_kw)
         if skip:
             print(f"驗證集跳過前 {skip} 張（挑模型、調門檻用過），用後 {len(ds)} 張報分")
         dl = DataLoader(ds, batch_size=args.bs, shuffle=False, num_workers=args.workers)

@@ -56,6 +56,13 @@ def get_args(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no_amp", action="store_true")
     ap.add_argument("--aug", action="store_true", help="資料增強：隨機縮放裁切＋顏色抖動（預設只有左右翻轉）")
+    # 12/18 小物件實驗
+    ap.add_argument("--cache", default="cache", help="快取資料夾：cache（512）或 cache640（640）")
+    ap.add_argument("--size_w", type=float, default=0.0,
+                    help="小物件加權的參考面積（例如 4096 = 64×64；0 = 不用）")
+    ap.add_argument("--size_wmax", type=float, default=10.0, help="小物件加權的上限")
+    ap.add_argument("--contact_w0", type=float, default=0.0, help="相黏處加權的 w0（U-Net 用 10；0 = 不用）")
+    ap.add_argument("--contact_sigma", type=float, default=5.0, help="相黏處加權的 σ（像素）")
     ap.add_argument("--limit_train", type=int, default=0, help="只用前幾張訓練（小量測試用）")
     ap.add_argument("--limit_val", type=int, default=0)
     ap.add_argument("--val_metric_n", type=int, default=500, help="每輪用幾張驗證圖算物件指標")
@@ -91,8 +98,12 @@ def main(argv=None):
     amp = not args.no_amp and device.type == "cuda"
     torch.backends.cudnn.benchmark = True
 
-    train_ds = CocoCache(args.data_root, "train", args.neigh, args.bd_width, train=True, limit=args.limit_train, aug=args.aug)
-    val_ds = CocoCache(args.data_root, "val", args.neigh, args.bd_width, limit=args.limit_val)
+    train_ds = CocoCache(args.data_root, "train", args.neigh, args.bd_width, train=True, limit=args.limit_train,
+                         aug=args.aug, cache=args.cache, size_w=args.size_w, size_wmax=args.size_wmax,
+                         contact_w0=args.contact_w0, contact_sigma=args.contact_sigma)
+    # 驗證集的損失不加權（各模型才比得了），標註一律用 512 的
+    val_ds = CocoCache(args.data_root, "val", args.neigh, args.bd_width, limit=args.limit_val,
+                       cache=args.cache, gt_cache="cache")
     kw = dict(num_workers=args.workers, pin_memory=device.type == "cuda",
               persistent_workers=args.workers > 0)
     train_dl = DataLoader(train_ds, batch_size=args.bs, shuffle=True, drop_last=True, **kw)
@@ -127,9 +138,10 @@ def main(argv=None):
             x = batch["image"].to(device, non_blocking=True)
             y = batch["target"].to(device, non_blocking=True)
             v = batch["valid"].to(device, non_blocking=True)
+            pw = batch["weight"].to(device, non_blocking=True) if (args.size_w or args.contact_w0) else None
             with torch.autocast(device.type, enabled=amp):
                 logits = model(x)
-            loss, parts = criterion(logits, y, v)
+            loss, parts = criterion(logits, y, v, pw)
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.step(opt)

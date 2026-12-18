@@ -16,6 +16,10 @@
     <root>/images/<split>/<檔名>.jpg                     原圖
     <root>/cache/<split>/<id>.jpg、<id>.png              512x512 的圖和物件編號圖
     <root>/meta_<split>.json                            每張圖有幾個物件等統計
+
+640 解析度版（12/18 小物件實驗）：
+    python prepare_data.py --root D:/dip_final/data --size 640 --min_area 100 --cache_name cache640 --only train val
+    原圖已經下載過就不會重抓；min_area 照面積比例放大（64 × (640/512)² = 100），不計分的物件和 512 版一樣。
 """
 import argparse
 import json
@@ -106,9 +110,9 @@ def choose_splits(args, tr_images, tr_anns, va_images, va_anns):
     return splits
 
 
-def process(root, split, ids, images, anns, size, min_area, threads):
+def process(root, split, ids, images, anns, size, min_area, threads, cache_name="cache"):
     img_dir = os.path.join(root, "images", split)
-    cache_dir = os.path.join(root, "cache", split)
+    cache_dir = os.path.join(root, cache_name, split)
     os.makedirs(img_dir, exist_ok=True)
     os.makedirs(cache_dir, exist_ok=True)
 
@@ -140,7 +144,7 @@ def process(root, split, ids, images, anns, size, min_area, threads):
             done += 1
             if done % 500 == 0 or done == len(ids):
                 print(f"  {split}: {done}/{len(ids)}", flush=True)
-    meta_path = os.path.join(root, f"meta_{split}.json")
+    meta_path = os.path.join(root, f"meta_{split}.json" if cache_name == "cache" else f"meta_{cache_name}_{split}.json")
     if not all(m.get("cached") for m in meta):
         with open(meta_path, "w") as f:
             json.dump(meta, f)
@@ -161,6 +165,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--resplit", action="store_true", help="忽略已有的清單，重新抽")
+    ap.add_argument("--cache_name", default="cache", help="快取資料夾名稱（640 版用 cache640）")
+    ap.add_argument("--only", nargs="+", default=["train", "val", "test"], choices=["train", "val", "test"])
     args = ap.parse_args()
 
     os.makedirs(args.root, exist_ok=True)
@@ -168,9 +174,9 @@ def main():
     tr_images, tr_anns = load_coco(os.path.join(ann_dir, "instances_train2017.json"))
     va_images, va_anns = load_coco(os.path.join(ann_dir, "instances_val2017.json"))
     splits = choose_splits(args, tr_images, tr_anns, va_images, va_anns)
-    for s in ("train", "val", "test"):
+    for s in args.only:
         images, anns = (va_images, va_anns) if s == "test" else (tr_images, tr_anns)
-        process(args.root, s, splits[s], images, anns, args.size, args.min_area, args.threads)
+        process(args.root, s, splits[s], images, anns, args.size, args.min_area, args.threads, args.cache_name)
     print("完成")
 
 

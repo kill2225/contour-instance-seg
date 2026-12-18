@@ -15,9 +15,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def _weighted_bce(logit, target, valid, pos_weight):
+def _weighted_bce(logit, target, valid, pos_weight, pixw=None):
     w = torch.as_tensor(pos_weight, dtype=logit.dtype, device=logit.device)
     loss = F.binary_cross_entropy_with_logits(logit, target, pos_weight=w, reduction="none")
+    if pixw is not None:  # 逐像素權重（小物件加權、相黏處加權）
+        loss = loss * pixw
     return (loss * valid).sum() / valid.sum().clamp(min=1)
 
 
@@ -34,18 +36,19 @@ class SegLoss(nn.Module):
     logits [B,C,H,W]：contour 模式 C=2（前景、邊界），region 模式 C=1（前景）
     target [B,2,H,W]：前景圖、邊界圖
     valid  [B,H,W]  ：0 的地方不算損失
+    pixw   [B,H,W]  ：逐像素權重（可省略；dataset.py 的 size_weight、contact_weight）
     """
 
     def __init__(self, mode="contour", w_fg=1.0, w_bd=10.0, dice=0.0, lam_bd=1.0):
         super().__init__()
         self.mode, self.w_fg, self.w_bd, self.dice, self.lam_bd = mode, w_fg, w_bd, dice, lam_bd
 
-    def forward(self, logits, target, valid):
+    def forward(self, logits, target, valid, pixw=None):
         logits = logits.float()
-        parts = {"fg": _weighted_bce(logits[:, 0], target[:, 0], valid, self.w_fg)}
+        parts = {"fg": _weighted_bce(logits[:, 0], target[:, 0], valid, self.w_fg, pixw)}
         total = parts["fg"]
         if self.mode == "contour":
-            parts["bd"] = _weighted_bce(logits[:, 1], target[:, 1], valid, self.w_bd)
+            parts["bd"] = _weighted_bce(logits[:, 1], target[:, 1], valid, self.w_bd, pixw)
             total = total + self.lam_bd * parts["bd"]
             if self.dice > 0:
                 parts["bd_dice"] = _dice(logits[:, 1], target[:, 1], valid)
