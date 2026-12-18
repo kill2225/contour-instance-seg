@@ -27,12 +27,15 @@ from postprocess import extract_contours, to_instances
 from visualize import panel
 
 # 後處理的預設值（門檻只用驗證集調）
-PP_DEFAULT = dict(t_fg=0.5, t_bd=0.5, conn=4, min_seed=8, min_area=64, max_grow=64, region_conn=8)
+PP_DEFAULT = dict(t_fg=0.5, t_bd=0.5, conn=4, min_seed=8, min_area=64, max_grow=0, region_conn=8,
+                  region_split="none", min_dist=10)
 
 
 def load_checkpoint(path, device):
     ck = torch.load(path, map_location=device, weights_only=False)
     cfg = ck["cfg"]
+    # 12/18 以前訓練的模型，存檔裡寫著 max_grow=64（有 bug 的舊後處理）。拿掉，改用現在的預設（不設上限）。
+    cfg.get("pp", {}).pop("max_grow", None)
     model = build_model(cfg["mode"], cfg["backbone"], pretrained=False).to(device)
     model.load_state_dict(ck["model"])
     model.eval()
@@ -117,11 +120,16 @@ def measure_time(model, dataset, mode, device, pp, n=200, warmup=10, amp=True):
 
 
 @torch.no_grad()
-def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True):
-    """只用驗證集，試幾組後處理門檻，回傳 PQ 最高的那組。
+def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True, verbose=True):
+    """只用驗證集前 n 張，試幾組後處理門檻，回傳 PQ 最高的那組。
 
-    試的是：邊界門檻 t_bd（多亮才算邊界）、種子最小面積 min_seed。
-    region 模式沒有邊界圖，只試前景門檻 t_fg。
+    12/18 審查後改成兩邊公平：
+    - contour：先在前景門檻 0.5 下試 邊界門檻 t_bd × 種子最小面積 min_seed（7 × 4 組），
+      再固定最好的那組，試前景門檻 t_fg（7 組）。門檻範圍 0.2–0.8（neon 建議放寬，
+      因為邊界權重 1 或 20 的模型，最佳門檻會偏離 0.5）。
+    - region ：前景門檻 t_fg（7 組）× 連通性 4／8，共 14 組。
+    - region＋分水嶺：前景門檻 t_fg（7 組）× 山頂最小間距 min_dist（5、10、20），共 21 組。
+    報分時要跳過這 n 張（main 的 --holdout），不然分數會偏樂觀。
     """
     model.eval()
     probs, insts = [], []
@@ -131,21 +139,32 @@ def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True):
             p = torch.sigmoid(model(item["image"][None].to(device)).float())[0]
         probs.append((p * 255).round().byte().cpu().numpy())  # 存成 0~255 省記憶體
         insts.append(item["inst"].numpy())
-    if mode == "contour":
-        grid = [dict(t_bd=t, min_seed=s) for t in (0.3, 0.4, 0.5, 0.6, 0.7) for s in (4, 8, 16)]
-    else:
-        grid = [dict(t_fg=t) for t in (0.3, 0.4, 0.5, 0.6, 0.7)]
+
     rows = []
-    for g in grid:
-        cur = dict(pp, **g)
-        ev = Evaluator()
-        for p, inst in zip(probs, insts):
-            ev.update(inst, to_instances(p.astype(np.float32) / 255.0, mode, **cur))
-        s = ev.summary()
-        rows.append(dict(g, PQ=s["PQ"], F1=s["F1@0.5"], count_mae=s["count_mae"]))
-        print("  ", rows[-1], flush=True)
-    best = max(rows, key=lambda r: r["PQ"])
-    return {k: best[k] for k in grid[0]}, rows
+
+    def run(grid, base):
+        for g in grid:
+            cur = dict(base, **g)
+            ev = Evaluator()
+            for p, inst in zip(probs, insts):
+                ev.update(inst, to_instances(p.astype(np.float32) / 255.0, mode, **cur))
+            s = ev.summary()
+            rows.append(dict(g, PQ=s["PQ"], F1=s["F1@0.5"], count_mae=s["count_mae"]))
+            if verbose:
+                print("  ", {k: (round(v, 4) if isinstance(v, float) else v) for k, v in rows[-1].items()},
+                      flush=True)
+        best = max(rows[-len(grid):], key=lambda r: r["PQ"])
+        return {k: best[k] for k in grid[0]}
+
+    ths = (0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8)
+    if mode == "contour":
+        best = run([dict(t_bd=t, min_seed=m) for t in ths for m in (4, 8, 16, 32)], dict(pp, t_fg=0.5))
+        best.update(run([dict(best, t_fg=t) for t in ths], pp))
+    elif pp.get("region_split", "none") == "distance":
+        best = run([dict(t_fg=t, min_dist=d) for t in ths for d in (5, 10, 20)], pp)
+    else:
+        best = run([dict(t_fg=t, region_conn=c) for t in ths for c in (4, 8)], pp)
+    return best, rows
 
 
 SHOW = ["PQ", "F1@0.5", "P@0.5", "R@0.5", "SQ", "F1@0.75", "fgIoU", "bF1",
@@ -176,17 +195,23 @@ def main(argv=None):
     ap.add_argument("--tune", type=int, default=0,
                     help="先用驗證集前幾張調後處理門檻，結果存成 pp_tuned.json（0 = 不調）")
     ap.add_argument("--use_tuned", action="store_true", help="使用之前調好的 pp_tuned.json")
+    ap.add_argument("--holdout", type=int, default=-1,
+                    help="驗證集報分時跳過前幾張（預設 = --tune 的張數，避免用調參的圖報分）")
+    ap.add_argument("--tag", default="", help="輸出檔名加的標記，例如 ws（region＋分水嶺）")
     for k, v in PP_DEFAULT.items():
         ap.add_argument(f"--{k}", type=type(v), default=None)
     args = ap.parse_args(argv)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.backends.cudnn.benchmark = True  # 和訓練時一樣，計時才公平
     model, cfg = load_checkpoint(args.ckpt, device)
     pp = dict(PP_DEFAULT, **cfg.get("pp", {}))
     out_dir = args.out or os.path.dirname(os.path.abspath(args.ckpt))
     os.makedirs(out_dir, exist_ok=True)
-    tuned_path = os.path.join(out_dir, "pp_tuned.json")
+    tag = f"_{args.tag}" if args.tag else ""
+    tuned_path = os.path.join(out_dir, f"pp_tuned{tag}.json")
     print(f"模型 {args.ckpt}（{cfg['mode']}，{cfg['backbone']}，第 {cfg.get('epoch', '?')} 輪）")
+    pp.update({k: getattr(args, k) for k in PP_DEFAULT if getattr(args, k) is not None})
     if args.tune:  # 門檻只用驗證集調，測試集不參與
         print(f"用驗證集前 {args.tune} 張調後處理門檻：")
         val_ds = CocoCache(args.data_root, "val", cfg["neigh"], cfg["bd_width"])
@@ -199,20 +224,25 @@ def main(argv=None):
     pp.update({k: getattr(args, k) for k in PP_DEFAULT if getattr(args, k) is not None})
     print("後處理設定", pp)
 
+    holdout = args.holdout if args.holdout >= 0 else (args.tune or cfg.get("val_metric_n", 0))
     results = {}
     for split in args.split:
-        ds = CocoCache(args.data_root, split, cfg["neigh"], cfg["bd_width"], limit=args.limit)
+        skip = holdout if split == "val" else 0
+        ds = CocoCache(args.data_root, split, cfg["neigh"], cfg["bd_width"], limit=args.limit, offset=skip)
+        if skip:
+            print(f"驗證集跳過前 {skip} 張（挑模型、調門檻用過），用後 {len(ds)} 張報分")
         dl = DataLoader(ds, batch_size=args.bs, shuffle=False, num_workers=args.workers)
-        vis_dir = os.path.join(out_dir, f"vis_{split}") if args.vis else None
+        vis_dir = os.path.join(out_dir, f"vis_{split}{tag}") if args.vis else None
         if vis_dir:
             os.makedirs(vis_dir, exist_ok=True)
         m = evaluate(model, dl, cfg["mode"], device, pp, vis_dir=vis_dir, vis_n=args.vis)
         if args.time_n:
             m.update(measure_time(model, ds, cfg["mode"], device, pp, args.time_n))
         m["pp"] = pp
+        m["skipped_first"] = skip
         print_metrics(split, m)
         results[split] = m
-        with open(os.path.join(out_dir, f"metrics_{split}.json"), "w", encoding="utf-8") as f:
+        with open(os.path.join(out_dir, f"metrics_{split}{tag}.json"), "w", encoding="utf-8") as f:
             json.dump(m, f, indent=2, ensure_ascii=False)
     return results
 

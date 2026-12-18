@@ -63,18 +63,40 @@ class Evaluator:
         """gt_raw：標註的編號圖（含 IGNORE）；pred_raw：預測的編號圖。"""
         valid = gt_raw != IGNORE
         gt = np.where(valid, gt_raw, 0).astype(np.int32)
-        # 預測落在不計分區域的部分拿掉；一個預測物件有一半以上在不計分區域就整個不算
+        # 不計分區域的處理（12/18 照 astra 的審查意見修正，做法同 COCO）：
+        # 1. 預測只看有效區域內的像素，用它和標註配對。
+        # 2. 沒配對到的預測，如果一半以上落在不計分區域，就不算誤報、也不算進預測個數。
+        #    （修正前是「一半以上在不計分區域」就先整個丟掉，連配對成功的也丟。）
         pred = np.where(valid, pred_raw, 0).astype(np.int32)
         if pred_raw.max() > 0:
             full = np.bincount(pred_raw.ravel(), minlength=pred_raw.max() + 1)
             left = np.bincount(pred.ravel(), minlength=pred_raw.max() + 1)
-            keep = (left * 2 > full) & (left > 0)
+            keep = left > 0
             keep[0] = False
             remap = np.zeros(len(full), np.int32)
             remap[keep] = np.arange(1, int(keep.sum()) + 1)
             pred = remap[pred]
+            mostly_ignored = (left * 2 <= full)[keep]       # 依新編號排列
+        else:
+            mostly_ignored = np.zeros(0, bool)
 
-        g, p = int(gt.max()), int(pred.max())
+        g = int(gt.max())
+        iou = None
+        if g > 0 and pred.max() > 0:
+            iou, _, _ = iou_matrix(gt, pred)
+            matched = iou.max(0) > 0.5
+            drop = mostly_ignored & ~matched
+            if drop.any():  # 拿掉「沒配對到、又大多在不計分區域」的預測
+                remap = np.zeros(len(drop) + 1, np.int32)
+                remap[1:][~drop] = np.arange(1, int((~drop).sum()) + 1)
+                pred = remap[pred]
+                iou = iou[:, ~drop]
+        elif pred.max() > 0:
+            remap = np.zeros(len(mostly_ignored) + 1, np.int32)
+            remap[1:][~mostly_ignored] = np.arange(1, int((~mostly_ignored).sum()) + 1)
+            pred = remap[pred]
+
+        p = int(pred.max())
         self.n_gt += g
         self.n_pred += p
         self.count_err.append(p - g)
@@ -85,7 +107,6 @@ class Evaluator:
             size_bin = np.digitize(area_g, [32 * 32, 96 * 96])
             self.size_gt += np.bincount(size_bin, minlength=3)
         if g > 0 and p > 0:
-            iou, _, _ = iou_matrix(gt, pred)
             best = iou.max(1)
             for t in self.thr:
                 hit = best > t

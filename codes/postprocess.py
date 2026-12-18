@@ -3,18 +3,28 @@
 contour 模式（我們的方法）：
   1. 內部 = 是前景、而且不是邊界 的像素。
   2. 對內部做連通元件標號：連在一起的算同一塊，一塊就是一個物件（種子）。
-  3. 每一塊同時往外長，一次長 1 格，只能長進前景裡，直到沒地方可長。
+  3. 每一塊同時往外長，一次長 1 格，只能長進前景裡，一直長到沒地方可長為止。
      這一步把剛才被挖掉的邊界還給各自的物件。
-  4. 還有前景沒被任何一塊長到（整個物件都被當成邊界的小東西），自己算一個物件。
+     12/18 修正：原本最多只長 64 步（max_grow=64），邊界帶太寬時長不滿，
+     剩下的前景會在步驟 4 被算成新物件，造成多算。neon 和 astra 第一輪審查都抓到這個 bug。
+     現在 max_grow 預設 0 = 不設上限；想重現修正前的結果就設 max_grow=64。
+     另有 grow="watershed"（沿著邊界機率低的地方淹水），結果較細緻但每張要多約 30 ms，預設不用。
+     已知小缺點：兩塊同時長到同一格時，編號大的那塊拿走（只影響交界的 1 格）。
+  4. 還有前景沒被任何一塊淹到（整個物件都被當成邊界的小東西），自己算一個物件。
   5. 沿著每個物件的外圍走一圈，得到封閉輪廓。
 
 region 模式（對照組）：直接對前景做連通元件。相黏的物件會被算成同一個。
+  region_split="distance"（12/18 依 neon 建議加的第二個對照組）：課本的傳統做法，
+  先算每個前景像素離背景多遠（距離轉換），每個「離背景最遠的山頂」當一個種子，
+  再用分水嶺把前景分給最近的山頂。不用訓練，只靠形狀把相黏物件切開。
+  用來回答「邊界圖是不是比傳統分水嶺更會切」。
 
 這裡完全不會用到標註。
 """
 import cv2
 import numpy as np
 from scipy import ndimage
+from skimage.segmentation import watershed
 
 _CROSS = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
 
@@ -29,27 +39,48 @@ def _components(mask, conn, min_size):
     return remap[lab], int(keep.sum())
 
 
-def instances_from_region(p_fg, t_fg=0.5, conn=8, min_area=64):
-    lab, _ = _components(p_fg > t_fg, conn, min_area)
+def instances_from_region(p_fg, t_fg=0.5, conn=8, min_area=64, split="none", min_dist=10):
+    fg = p_fg > t_fg
+    if split == "distance":
+        from skimage.feature import peak_local_max
+        dist = cv2.distanceTransform(fg.astype(np.uint8), cv2.DIST_L2, 5)
+        comp, _ = _components(fg, conn, 1)
+        peaks = peak_local_max(dist, min_distance=min_dist, labels=comp.astype(np.int32), exclude_border=False)
+        markers = np.zeros(fg.shape, np.int32)
+        markers[tuple(peaks.T)] = np.arange(1, len(peaks) + 1)
+        lab = watershed(-dist, markers, mask=fg, connectivity=1 if conn == 4 else 2)
+        areas = np.bincount(lab.ravel(), minlength=lab.max() + 1)
+        keep = areas >= min_area
+        keep[0] = False
+        remap = np.zeros(len(areas), np.int32)
+        remap[keep] = np.arange(1, int(keep.sum()) + 1)
+        return remap[lab]
+    lab, _ = _components(fg, conn, min_area)
     return lab.astype(np.int32)
 
 
 def instances_from_contour(p_fg, p_bd, t_fg=0.5, t_bd=0.5, conn=4,
-                           min_seed=8, min_area=64, max_grow=64):
+                           min_seed=8, min_area=64, max_grow=0, grow="dilate"):
     fg = p_fg > t_fg
     interior = fg & (p_bd < t_bd)
     lab, k = _components(interior, conn, min_seed)       # 步驟 1、2
 
-    for _ in range(max_grow):                            # 步驟 3
-        grown = cv2.dilate(lab, _CROSS)
-        new = (lab == 0) & fg & (grown > 0)
-        if not new.any():
-            break
-        lab[new] = grown[new]
+    if grow == "watershed":                              # 步驟 3
+        if k > 0:
+            lab = watershed(p_bd.astype(np.float32), markers=lab.astype(np.int32),
+                            mask=fg, connectivity=1).astype(np.uint16)
+    else:
+        steps = max_grow if max_grow > 0 else lab.shape[0] + lab.shape[1]
+        for _ in range(steps):
+            grown = cv2.dilate(lab, _CROSS)
+            new = (lab == 0) & fg & (grown > 0)
+            if not new.any():
+                break
+            lab[new] = grown[new]
 
     rest = fg & (lab == 0)                               # 步驟 4
     if rest.any():
-        extra, n_extra = _components(rest, 8, min_area)
+        extra, n_extra = _components(rest, conn, min_area)  # 和種子用同一種連通性（astra 建議）
         lab[extra > 0] = extra[extra > 0] + k
         k += n_extra
 
@@ -65,11 +96,12 @@ def instances_from_contour(p_fg, p_bd, t_fg=0.5, t_bd=0.5, conn=4,
 def to_instances(prob, mode, **pp):
     """prob：模型輸出過 sigmoid 後的 numpy 陣列 [C,H,W]。回傳物件編號圖 [H,W]。"""
     if mode == "contour":
-        keys = ("t_fg", "t_bd", "conn", "min_seed", "min_area", "max_grow")
+        keys = ("t_fg", "t_bd", "conn", "min_seed", "min_area", "max_grow", "grow")
         return instances_from_contour(prob[0], prob[1], **{k: pp[k] for k in keys if k in pp})
-    keys = ("t_fg", "min_area")
+    keys = ("t_fg", "min_area", "min_dist")
     kw = {k: pp[k] for k in keys if k in pp}
-    return instances_from_region(prob[0], conn=pp.get("region_conn", 8), **kw)
+    return instances_from_region(prob[0], conn=pp.get("region_conn", 8),
+                                 split=pp.get("region_split", "none"), **kw)
 
 
 def extract_contours(lab):

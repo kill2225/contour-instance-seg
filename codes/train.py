@@ -55,6 +55,7 @@ def get_args(argv=None):
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no_amp", action="store_true")
+    ap.add_argument("--aug", action="store_true", help="資料增強：隨機縮放裁切＋顏色抖動（預設只有左右翻轉）")
     ap.add_argument("--limit_train", type=int, default=0, help="只用前幾張訓練（小量測試用）")
     ap.add_argument("--limit_val", type=int, default=0)
     ap.add_argument("--val_metric_n", type=int, default=500, help="每輪用幾張驗證圖算物件指標")
@@ -90,7 +91,7 @@ def main(argv=None):
     amp = not args.no_amp and device.type == "cuda"
     torch.backends.cudnn.benchmark = True
 
-    train_ds = CocoCache(args.data_root, "train", args.neigh, args.bd_width, train=True, limit=args.limit_train)
+    train_ds = CocoCache(args.data_root, "train", args.neigh, args.bd_width, train=True, limit=args.limit_train, aug=args.aug)
     val_ds = CocoCache(args.data_root, "val", args.neigh, args.bd_width, limit=args.limit_val)
     kw = dict(num_workers=args.workers, pin_memory=device.type == "cuda",
               persistent_workers=args.workers > 0)

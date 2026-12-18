@@ -45,6 +45,9 @@ TRAIN_RUNS = {
     "width2": ("邊界線加粗到 2 格", ["--bd_width", "2"]),
     "dice":   ("邊界多加 Dice 損失", ["--dice", "1"]),
     "region": ("對照組：只預測前景圖", ["--mode", "region"]),
+    # 12/18 審查後加：資料增強（隨機縮放裁切＋顏色抖動）
+    "aug_dice": ("資料增強＋邊界 Dice（目前最佳設定）", ["--aug", "--dice", "1"]),
+    "aug_region": ("對照組＋資料增強", ["--mode", "region", "--aug"]),
 }
 # 只改後處理：(名稱, 用哪個模型, 連通性)
 POST_RUNS = [("base", 4), ("base", 8), ("neigh8", 4), ("neigh8", 8)]
@@ -73,10 +76,16 @@ def train_all(args, names):
 
 
 def eval_all(args, names):
-    """每個模型在整個驗證集上重新評估一次（訓練時每輪只算前幾百張）。"""
+    """每個模型照同一套規則重新評估（12/18 審查後修正）：
+
+    1. 驗證集前 --tune_n 張（預設 500，也是訓練時挑最佳輪用的那批）：調後處理門檻。
+    2. 驗證集其餘的圖（預設後 1,500 張）：用調好的門檻報分。
+    修正前是所有組都用固定門檻 0.5、在整個驗證集報分；neon 指出邊界權重不同的模型，
+    最佳門檻也不同，固定 0.5 只量到「誰剛好對準 0.5」。
+    """
     sys.path.insert(0, HERE)
     from dataset import CocoCache
-    from eval import PP_DEFAULT, evaluate, load_checkpoint
+    from eval import PP_DEFAULT, evaluate, load_checkpoint, tune_postprocess
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     rows = []
@@ -85,22 +94,30 @@ def eval_all(args, names):
         ckpt = os.path.join(args.out, name, "best.pt")
         if not os.path.exists(ckpt):
             return
-        cache = os.path.join(args.out, name, f"val_full_{tag}.json")
+        cache = os.path.join(args.out, name, f"val_tuned_{tag}.json")
         if os.path.exists(cache) and not args.re_eval:
             m = json.load(open(cache, encoding="utf-8"))
         else:
+            print(f"[評估] {tag}", flush=True)
             model, cfg = load_checkpoint(ckpt, device)
             pp = dict(PP_DEFAULT, **cfg.get("pp", {}))
             pp.update(pp_over)
-            ds = CocoCache(args.data_root, "val", cfg["neigh"], cfg["bd_width"], limit=args.limit_val)
+            tune_ds = CocoCache(args.data_root, "val", cfg["neigh"], cfg["bd_width"])
+            best, grid = tune_postprocess(model, tune_ds, cfg["mode"], device, pp, args.tune_n, verbose=False)
+            pp.update(best)
+            ds = CocoCache(args.data_root, "val", cfg["neigh"], cfg["bd_width"],
+                           limit=args.limit_val, offset=args.tune_n)
             dl = DataLoader(ds, batch_size=args.bs, num_workers=args.workers)
             m = evaluate(model, dl, cfg["mode"], device, pp)
-            m["epoch"] = cfg.get("epoch")
+            m.update(epoch=cfg.get("epoch"), pp=pp, tune_grid=grid, skipped_first=args.tune_n)
             json.dump(m, open(cache, "w", encoding="utf-8"), indent=2)
+            print(f"   PQ {m['PQ']:.4f}  門檻 {best}", flush=True)
         rows.append((tag, m))
 
     for name in names:
         run(name, name)
+        if "--mode" in TRAIN_RUNS[name][1]:  # region 類的模型，另外評一次「＋分水嶺」
+            run(name, f"{name}+ws", region_split="distance")
     for name, conn in POST_RUNS:
         if name in names:
             run(name, f"{name}+conn{conn}", conn=conn)
@@ -111,11 +128,12 @@ def write_table(args, rows):
     desc = {k: v[0] for k, v in TRAIN_RUNS.items()}
     lines = ["| 組別 | 說明 | 最佳輪 | " + " | ".join(COLS) + " |", "|---|---|---|" + "---|" * len(COLS)]
     for tag, m in rows:
-        d = desc.get(tag, f"{tag.split('+')[0]} 的模型，連通元件用 {tag[-1]} 連通")
+        d = desc.get(tag) or (f"{tag[:-3]} 的模型，前景再用距離轉換＋分水嶺切開（傳統做法）" if tag.endswith("+ws")
+                              else f"{tag.split('+')[0]} 的模型，連通元件用 {tag[-1]} 連通")
         lines.append(f"| {tag} | {d} | {m.get('epoch', '')} | " + " | ".join(f"{m[c]:.3f}" for c in COLS) + " |")
     text = "\n".join(lines)
     with open(os.path.join(args.out, "ablation_results.md"), "w", encoding="utf-8") as f:
-        f.write("# 消融實驗（驗證集）\n\n" + text + "\n")
+        f.write("# 消融實驗（驗證集）\n\n每組都用驗證集前 500 張調後處理門檻，用其餘的圖報分。\n\n" + text + "\n")
     with open(os.path.join(args.out, "ablation_results.json"), "w", encoding="utf-8") as f:
         json.dump({tag: m for tag, m in rows}, f, indent=2)
     print("\n" + text)
@@ -136,6 +154,7 @@ def main(argv=None):
     ap.add_argument("--val_metric_n", type=int, default=500)
     ap.add_argument("--table_only", action="store_true", help="不訓練，只評估並整理表格")
     ap.add_argument("--re_eval", action="store_true", help="忽略已存的評估結果，重新評估")
+    ap.add_argument("--tune_n", type=int, default=500, help="驗證集前幾張用來調門檻，報分時跳過")
     args = ap.parse_args(argv)
     args.out = os.path.abspath(args.out)
     os.makedirs(args.out, exist_ok=True)

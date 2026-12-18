@@ -102,6 +102,29 @@ def build_instance_map(anns, orig_h, orig_w, size=512, min_area=64):
     return remap[inst], n_obj, n_small
 
 
+# ---------- 資料增強（只在訓練時用） ----------
+def random_scale_crop(img, inst, lo=0.6):
+    """隨機裁一塊（邊長是原圖的 lo～1 倍），再放大回原大小。物件會變大，邊界會重新算成 1 格粗。"""
+    h, w = inst.shape
+    s = np.random.uniform(lo, 1.0)
+    ch, cw = int(h * s), int(w * s)
+    y, x = np.random.randint(0, h - ch + 1), np.random.randint(0, w - cw + 1)
+    img = cv2.resize(img[y:y + ch, x:x + cw], (w, h), interpolation=cv2.INTER_LINEAR)
+    inst = cv2.resize(inst[y:y + ch, x:x + cw], (w, h), interpolation=cv2.INTER_NEAREST)
+    return img, inst
+
+
+def color_jitter(img, b=0.2, c=0.2, sat=0.2):
+    """隨機調亮度、對比、飽和度（各 ±20%）。"""
+    x = img.astype(np.float32)
+    x = x * np.random.uniform(1 - b, 1 + b)
+    m = x.mean()
+    x = (x - m) * np.random.uniform(1 - c, 1 + c) + m
+    gray = x.mean(2, keepdims=True)
+    x = (x - gray) * np.random.uniform(1 - sat, 1 + sat) + gray
+    return np.clip(x, 0, 255).astype(np.uint8)
+
+
 # ---------- 訓練／評估用的資料集 ----------
 class CocoCache(Dataset):
     """回傳一個 dict：
@@ -112,14 +135,16 @@ class CocoCache(Dataset):
         id     圖片編號
     """
 
-    def __init__(self, data_root, split, neigh=4, bd_width=1, train=False, limit=0):
+    def __init__(self, data_root, split, neigh=4, bd_width=1, train=False, limit=0, offset=0, aug=False):
         self.dir = os.path.join(data_root, "cache", split)
         if not os.path.isdir(self.dir):
             raise FileNotFoundError(f"找不到 {self.dir}，請先跑 prepare_data.py")
         self.ids = sorted(f[:-4] for f in os.listdir(self.dir) if f.endswith(".png"))
+        if offset:  # 跳過前 offset 張（驗證集前幾張留給挑模型、調門檻）
+            self.ids = self.ids[offset:]
         if limit:
             self.ids = self.ids[:limit]
-        self.neigh, self.bd_width, self.train = neigh, bd_width, train
+        self.neigh, self.bd_width, self.train, self.aug = neigh, bd_width, train, aug
 
     def __len__(self):
         return len(self.ids)
@@ -136,6 +161,9 @@ class CocoCache(Dataset):
         if self.train and torch.rand(1).item() < 0.5:  # 左右翻轉
             img = np.ascontiguousarray(img[:, ::-1])
             inst = np.ascontiguousarray(inst[:, ::-1])
+        if self.train and self.aug:  # 12/18 審查後加的資料增強（--aug）
+            img, inst = random_scale_crop(img, inst)
+            img = color_jitter(img)
 
         valid = inst != IGNORE
         fg = (inst > 0) & valid
