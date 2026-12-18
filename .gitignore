@@ -36,3 +36,4 @@ results/*/vis_test/
 slides/node_modules/
 slides/qa/
 slides/package-lock.json
+results/small_object/per_object_*.csv
