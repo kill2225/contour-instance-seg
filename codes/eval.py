@@ -30,7 +30,7 @@ from visualize import panel
 
 # 後處理的預設值（門檻只用驗證集調）
 PP_DEFAULT = dict(t_fg=0.5, t_bd=0.5, conn=4, min_seed=8, min_area=64, max_grow=0, region_conn=8,
-                  region_split="none", min_dist=10)
+                  region_split="none", min_dist=10, t_score=0.0)
 
 
 def labels_for(prob, mode, pp, gt_shape):
@@ -115,9 +115,14 @@ def evaluate(model, loader, mode, device, pp, criterion=None, max_images=0, amp=
                 break
             lab = labels_ms(prob[i], prob2[i] if use_ms else None, mode, pp, ms, inst[i].shape)
             ev.update(inst[i], lab)
-            if vis_dir and saved < vis_n and lab.shape == prob[i].shape[-2:]:
+            if vis_dir and saved < vis_n:
                 raw = loader.dataset.load_raw(seen)[0]
-                img = panel(raw, prob[i], extract_contours(lab), inst[i], mode)
+                p_vis = prob[i]
+                if lab.shape != p_vis.shape[-2:]:  # 640 的模型：圖和機率圖縮回標註大小再畫（12/19 修正：原本一張都不存）
+                    import cv2
+                    raw = cv2.resize(raw, lab.shape[::-1], interpolation=cv2.INTER_AREA)
+                    p_vis = np.stack([cv2.resize(c, lab.shape[::-1], interpolation=cv2.INTER_LINEAR) for c in p_vis])
+                img = panel(raw, p_vis, extract_contours(lab), inst[i], mode)
                 imwrite(os.path.join(vis_dir, f"{batch['id'][i]}.jpg"), img)
                 saved += 1
             seen += 1
@@ -149,7 +154,8 @@ def measure_time(model, dataset, mode, device, pp, n=200, warmup=10, amp=True, m
         t1 = time.perf_counter()
         p = prob[0].cpu().numpy()
         p2 = prob2[0].cpu().numpy() if prob2 is not None else None
-        lab = labels_ms(p, p2, mode, pp, ms, p.shape[-2:])  # 計時不含縮回 512，只放大面積門檻
+        # 12/19 修正（neon）：原本傳 p.shape，640 版的面積門檻沒有放大。改成傳標註大小，計時含縮回 512（約 1 ms 內）
+        lab = labels_ms(p, p2, mode, pp, ms, tuple(dataset[i]["inst"].shape) if p.shape[-1] != 512 else p.shape[-2:])
         contours = extract_contours(lab)
         t2 = time.perf_counter()
         if i >= warmup:
@@ -169,7 +175,7 @@ def measure_time(model, dataset, mode, device, pp, n=200, warmup=10, amp=True, m
 
 
 @torch.no_grad()
-def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True, verbose=True):
+def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True, verbose=True, tune_score=False):
     """只用驗證集前 n 張，試幾組後處理門檻，回傳 PQ 最高的那組。
 
     12/18 審查後改成兩邊公平：
@@ -179,6 +185,8 @@ def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True, verbose=
     - region ：前景門檻 t_fg（7 組）× 連通性 4／8，共 14 組。
     - region＋分水嶺：前景門檻 t_fg（7 組）× 山頂最小間距 min_dist（5、10、20），共 21 組。
     報分時要跳過這 n 張（main 的 --holdout），不然分數會偏樂觀。
+    tune_score=True（12/19）：最後再試 種子最小面積 × 物件信心門檻 t_score（5 × 6 組）；
+    region 試 t_score（6 組）。用信心篩掉假物件後，種子面積可能可以放小，所以兩個一起試。
     """
     model.eval()
     probs, insts = [], []
@@ -210,10 +218,15 @@ def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True, verbose=
         # 12/18：min_seed 原本最大試到 32，基準模型選在 32（格點邊緣）；加到 64 又全選 64，所以再加 128、256。
         best = run([dict(t_bd=t, min_seed=m) for t in ths for m in (4, 8, 16, 32, 64, 128, 256)], dict(pp, t_fg=0.5))
         best.update(run([dict(best, t_fg=t) for t in ths], pp))
+        if tune_score:
+            best.update(run([dict(best, min_seed=m, t_score=s) for m in (4, 16, 64, 128, 256)
+                             for s in (0.0, 0.5, 0.6, 0.7, 0.8, 0.9)], pp))
     elif pp.get("region_split", "none") == "distance":
         best = run([dict(t_fg=t, min_dist=d) for t in ths for d in (5, 10, 20)], pp)
     else:
         best = run([dict(t_fg=t, region_conn=c) for t in ths for c in (4, 8)], pp)
+    if tune_score and mode != "contour":
+        best.update(run([dict(best, t_score=s) for s in (0.0, 0.5, 0.6, 0.7, 0.8, 0.9)], pp))
     return best, rows
 
 
@@ -290,6 +303,7 @@ def main(argv=None):
     ap.add_argument("--tune", type=int, default=0,
                     help="先用驗證集前幾張調後處理門檻，結果存成 pp_tuned.json（0 = 不調）")
     ap.add_argument("--use_tuned", action="store_true", help="使用之前調好的 pp_tuned.json")
+    ap.add_argument("--tune_score", action="store_true", help="調門檻時多試物件信心門檻 t_score（12/19）")
     ap.add_argument("--holdout", type=int, default=-1,
                     help="驗證集報分時跳過前幾張（預設 = --tune 的張數，避免用調參的圖報分）")
     ap.add_argument("--tag", default="", help="輸出檔名加的標記，例如 ws（region＋分水嶺）、ms（多尺度合併）")
@@ -318,7 +332,7 @@ def main(argv=None):
     if args.tune:  # 門檻只用驗證集調，測試集不參與
         print(f"用驗證集前 {args.tune} 張調後處理門檻：")
         val_ds = CocoCache(args.data_root, "val", cfg["neigh"], cfg["bd_width"], **cache_kw)
-        best, rows = tune_postprocess(model, val_ds, cfg["mode"], device, pp, args.tune)
+        best, rows = tune_postprocess(model, val_ds, cfg["mode"], device, pp, args.tune, tune_score=args.tune_score)
         with open(tuned_path, "w", encoding="utf-8") as f:
             json.dump({"best": best, "grid": rows}, f, indent=2)
         pp.update(best)

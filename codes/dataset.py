@@ -114,6 +114,37 @@ def random_scale_crop(img, inst, lo=0.6):
     return img, inst
 
 
+def random_scale_crop2(img, inst, lo=0.6, hi=1.6, min_area=64):
+    """雙向縮放（12/19，neon 指出舊版只放大）：s 是「取景框邊長 ÷ 原圖邊長」，在 lo～hi 之間隨機取。
+
+    - s < 1：裁一塊放大（物件變大，和舊版一樣）。
+    - s > 1：取景框比原圖大，原圖隨機放在框裡、其餘補黑（背景），整框縮回原大小 → 物件變小。
+      例如 s = 1.5，物件邊長變成 2/3、面積變成 0.44 倍：中物件會變成小物件，模型多看到小物件的樣子。
+    放大縮小後，面積不到 min_area 的物件（被裁到只剩一角、或縮得太小）標成不計分，
+    和標註的規則一樣（縮圖後不到 64 像素的不計分）。
+    """
+    h, w = inst.shape
+    s = np.random.uniform(lo, hi)
+    ch, cw = int(round(h * s)), int(round(w * s))
+    if s <= 1:
+        y, x = np.random.randint(0, h - ch + 1), np.random.randint(0, w - cw + 1)
+        img, inst = img[y:y + ch, x:x + cw], inst[y:y + ch, x:x + cw]
+    else:
+        y, x = np.random.randint(0, ch - h + 1), np.random.randint(0, cw - w + 1)
+        big_img = np.zeros((ch, cw, 3), img.dtype)
+        big_inst = np.zeros((ch, cw), inst.dtype)
+        big_img[y:y + h, x:x + w], big_inst[y:y + h, x:x + w] = img, inst
+        img, inst = big_img, big_inst
+    img = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA if s > 1 else cv2.INTER_LINEAR)
+    inst = cv2.resize(inst, (w, h), interpolation=cv2.INTER_NEAREST)
+    areas = np.bincount(inst.ravel(), minlength=IGNORE + 1)
+    small = (areas > 0) & (areas < min_area)
+    small[0] = small[IGNORE] = False
+    if small.any():
+        inst = np.where(small[inst], IGNORE, inst).astype(inst.dtype)
+    return img, inst
+
+
 def color_jitter(img, b=0.2, c=0.2, sat=0.2):
     """隨機調亮度、對比、飽和度（各 ±20%）。"""
     x = img.astype(np.float32)
@@ -178,7 +209,8 @@ class CocoCache(Dataset):
     """
 
     def __init__(self, data_root, split, neigh=4, bd_width=1, train=False, limit=0, offset=0, aug=False,
-                 cache="cache", gt_cache=None, size_w=0.0, size_wmax=10.0, contact_w0=0.0, contact_sigma=5.0):
+                 cache="cache", gt_cache=None, size_w=0.0, size_wmax=10.0, contact_w0=0.0, contact_sigma=5.0,
+                 aug2=False):
         self.dir = os.path.join(data_root, cache, split)
         self.gt_dir = os.path.join(data_root, gt_cache, split) if gt_cache and gt_cache != cache else None
         self.size_w, self.size_wmax, self.contact_w0, self.contact_sigma = size_w, size_wmax, contact_w0, contact_sigma
@@ -189,7 +221,7 @@ class CocoCache(Dataset):
             self.ids = self.ids[offset:]
         if limit:
             self.ids = self.ids[:limit]
-        self.neigh, self.bd_width, self.train, self.aug = neigh, bd_width, train, aug
+        self.neigh, self.bd_width, self.train, self.aug, self.aug2 = neigh, bd_width, train, aug, aug2
 
     def __len__(self):
         return len(self.ids)
@@ -206,7 +238,10 @@ class CocoCache(Dataset):
         if self.train and torch.rand(1).item() < 0.5:  # 左右翻轉
             img = np.ascontiguousarray(img[:, ::-1])
             inst = np.ascontiguousarray(inst[:, ::-1])
-        if self.train and self.aug:  # 12/18 審查後加的資料增強（--aug）
+        if self.train and self.aug2:  # 12/19：雙向縮放（--aug2）
+            img, inst = random_scale_crop2(img, inst)
+            img = color_jitter(img)
+        elif self.train and self.aug:  # 12/18 審查後加的資料增強（--aug，只放大）
             img, inst = random_scale_crop(img, inst)
             img = color_jitter(img)
 

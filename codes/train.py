@@ -55,7 +55,9 @@ def get_args(argv=None):
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no_amp", action="store_true")
-    ap.add_argument("--aug", action="store_true", help="資料增強：隨機縮放裁切＋顏色抖動（預設只有左右翻轉）")
+    ap.add_argument("--aug", action="store_true", help="資料增強：隨機縮放裁切＋顏色抖動（預設只有左右翻轉）。只會放大物件")
+    ap.add_argument("--aug2", action="store_true",
+                    help="12/19 雙向縮放增強：物件放大或縮小（0.6～1.6 倍取景）＋顏色抖動；裁剩的碎片不計分")
     # 12/18 小物件實驗
     ap.add_argument("--cache", default="cache", help="快取資料夾：cache（512）或 cache640（640）")
     ap.add_argument("--size_w", type=float, default=0.0,
@@ -102,11 +104,11 @@ def main(argv=None):
 
     train_ds = CocoCache(args.data_root, "train", args.neigh, args.bd_width, train=True, limit=args.limit_train,
                          aug=args.aug, cache=args.cache, size_w=args.size_w, size_wmax=args.size_wmax,
-                         contact_w0=args.contact_w0, contact_sigma=args.contact_sigma)
+                         contact_w0=args.contact_w0, contact_sigma=args.contact_sigma, aug2=args.aug2)
     if args.extra_train:  # 12/19：加大訓練集，train（1 萬）＋ train_extra（2 萬）
         extra_ds = CocoCache(args.data_root, "train_extra", args.neigh, args.bd_width, train=True,
                              aug=args.aug, cache=args.cache, size_w=args.size_w, size_wmax=args.size_wmax,
-                             contact_w0=args.contact_w0, contact_sigma=args.contact_sigma)
+                             contact_w0=args.contact_w0, contact_sigma=args.contact_sigma, aug2=args.aug2)
         train_ds = ConcatDataset([train_ds, extra_ds])
     # 驗證集的損失不加權（各模型才比得了），標註一律用 512 的
     val_ds = CocoCache(args.data_root, "val", args.neigh, args.bd_width, limit=args.limit_val,

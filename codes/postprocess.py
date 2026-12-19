@@ -19,6 +19,11 @@ region 模式（對照組）：直接對前景做連通元件。相黏的物件�
   再用分水嶺把前景分給最近的山頂。不用訓練，只靠形狀把相黏物件切開。
   用來回答「邊界圖是不是比傳統分水嶺更會切」。
 
+物件信心分數（12/19，neon 建議）：每個物件內部前景機率的平均。
+  真的小物件（清楚的杯子）前景機率通常很高；背景紋理或大物件碎片誤切出來的小塊，前景機率常常只是剛過門檻。
+  t_score > 0 時，平均前景機率低於 t_score 的物件丟掉。用「信心」而不是「面積」篩，小物件才不會被一刀切掉。
+  t_score = 0（預設）等於不篩，和 12/19 以前的結果完全一樣。
+
 這裡完全不會用到標註。
 """
 import cv2
@@ -27,6 +32,19 @@ from scipy import ndimage
 from skimage.segmentation import watershed
 
 _CROSS = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+
+
+def _keep(lab, k, min_area, p_fg=None, t_score=0.0):
+    """丟掉面積 < min_area、或平均前景機率 < t_score 的物件，重新編號。"""
+    areas = np.bincount(lab.ravel(), minlength=k + 1)
+    keep = areas >= min_area
+    if t_score > 0 and p_fg is not None:
+        score = np.bincount(lab.ravel(), weights=p_fg.ravel(), minlength=k + 1) / np.maximum(areas, 1)
+        keep &= score >= t_score
+    keep[0] = False
+    remap = np.zeros(len(areas), np.int32)
+    remap[keep] = np.arange(1, int(keep.sum()) + 1)
+    return remap[lab]
 
 
 def _components(mask, conn, min_size):
@@ -39,7 +57,7 @@ def _components(mask, conn, min_size):
     return remap[lab], int(keep.sum())
 
 
-def instances_from_region(p_fg, t_fg=0.5, conn=8, min_area=64, split="none", min_dist=10):
+def instances_from_region(p_fg, t_fg=0.5, conn=8, min_area=64, split="none", min_dist=10, t_score=0.0):
     fg = p_fg > t_fg
     if split == "distance":
         from skimage.feature import peak_local_max
@@ -49,18 +67,13 @@ def instances_from_region(p_fg, t_fg=0.5, conn=8, min_area=64, split="none", min
         markers = np.zeros(fg.shape, np.int32)
         markers[tuple(peaks.T)] = np.arange(1, len(peaks) + 1)
         lab = watershed(-dist, markers, mask=fg, connectivity=1 if conn == 4 else 2)
-        areas = np.bincount(lab.ravel(), minlength=lab.max() + 1)
-        keep = areas >= min_area
-        keep[0] = False
-        remap = np.zeros(len(areas), np.int32)
-        remap[keep] = np.arange(1, int(keep.sum()) + 1)
-        return remap[lab]
-    lab, _ = _components(fg, conn, min_area)
-    return lab.astype(np.int32)
+        return _keep(lab, int(lab.max()), min_area, p_fg, t_score)
+    lab, k = _components(fg, conn, min_area)
+    return _keep(lab.astype(np.int32), k, min_area, p_fg, t_score)
 
 
 def instances_from_contour(p_fg, p_bd, t_fg=0.5, t_bd=0.5, conn=4,
-                           min_seed=8, min_area=64, max_grow=0, grow="dilate"):
+                           min_seed=8, min_area=64, max_grow=0, grow="dilate", t_score=0.0):
     fg = p_fg > t_fg
     interior = fg & (p_bd < t_bd)
     lab, k = _components(interior, conn, min_seed)       # 步驟 1、2
@@ -84,21 +97,16 @@ def instances_from_contour(p_fg, p_bd, t_fg=0.5, t_bd=0.5, conn=4,
         lab[extra > 0] = extra[extra > 0] + k
         k += n_extra
 
-    # 太小的不算物件（和標註用同一個門檻）
-    areas = np.bincount(lab.ravel(), minlength=k + 1)
-    keep = areas >= min_area
-    keep[0] = False
-    remap = np.zeros(k + 1, np.int32)
-    remap[keep] = np.arange(1, int(keep.sum()) + 1)
-    return remap[lab]
+    # 太小的不算物件（和標註用同一個門檻）；t_score > 0 時再丟掉信心低的
+    return _keep(lab.astype(np.int32), k, min_area, p_fg, t_score)
 
 
 def to_instances(prob, mode, **pp):
     """prob：模型輸出過 sigmoid 後的 numpy 陣列 [C,H,W]。回傳物件編號圖 [H,W]。"""
     if mode == "contour":
-        keys = ("t_fg", "t_bd", "conn", "min_seed", "min_area", "max_grow", "grow")
+        keys = ("t_fg", "t_bd", "conn", "min_seed", "min_area", "max_grow", "grow", "t_score")
         return instances_from_contour(prob[0], prob[1], **{k: pp[k] for k in keys if k in pp})
-    keys = ("t_fg", "min_area", "min_dist")
+    keys = ("t_fg", "min_area", "min_dist", "t_score")
     kw = {k: pp[k] for k in keys if k in pp}
     return instances_from_region(prob[0], conn=pp.get("region_conn", 8),
                                  split=pp.get("region_split", "none"), **kw)

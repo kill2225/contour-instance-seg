@@ -52,6 +52,8 @@ def merge_scales(lab1, lab2, ms_area=1024, carve=False, min_area=64):
                 continue
             host = int(area1[k])
         if carve and (host == 0 or a < 0.25 * host):
+            if host:
+                area1[k] -= int(((out == k) & m).sum())  # 被挖走的部分不再算在大物件裡（12/19 neon）
             out[m] = nxt
         else:
             free = m & (out == 0)
