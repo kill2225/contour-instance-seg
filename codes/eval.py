@@ -18,11 +18,13 @@ import time
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from dataset import CocoCache, imwrite
 from metrics import Evaluator
 from model import build_model
+from multiscale import merge_scales
 from postprocess import extract_contours, to_instances
 from visualize import panel
 
@@ -49,6 +51,28 @@ def labels_for(prob, mode, pp, gt_shape):
     return lab
 
 
+# 多尺度推論合併的預設值（12/19，見 multiscale.py）；ms_scale=0 表示不用
+MS_DEFAULT = dict(ms_scale=0.0, ms_seed=16, ms_area=1024, ms_carve=0)
+
+
+def forward_probs(model, x, scale=1.0, amp=True):
+    """x：[B,3,H,W]。把圖放大 scale 倍（邊長取 32 的倍數）再推論，回傳 sigmoid 後的機率 [B,C,S,S]。"""
+    if scale != 1.0:
+        S = int(round(x.shape[-1] * scale / 32)) * 32
+        x = F.interpolate(x, size=(S, S), mode="bilinear", align_corners=False)
+    with torch.autocast(x.device.type, enabled=amp and x.device.type == "cuda"):
+        return torch.sigmoid(model(x).float())
+
+
+def labels_ms(prob1, prob2, mode, pp, ms, gt_shape):
+    """原尺寸的結果＋放大版的小物件。prob2 = None 時等於只用原尺寸。"""
+    lab = labels_for(prob1, mode, pp, gt_shape)
+    if prob2 is None:
+        return lab
+    lab2 = labels_for(prob2, mode, dict(pp, min_seed=ms["ms_seed"]), gt_shape)
+    return merge_scales(lab, lab2, ms["ms_area"], bool(ms["ms_carve"]), pp["min_area"])
+
+
 def load_checkpoint(path, device):
     ck = torch.load(path, map_location=device, weights_only=False)
     cfg = ck["cfg"]
@@ -62,12 +86,14 @@ def load_checkpoint(path, device):
 
 @torch.no_grad()
 def evaluate(model, loader, mode, device, pp, criterion=None, max_images=0, amp=True,
-             vis_dir=None, vis_n=0):
+             vis_dir=None, vis_n=0, ms=None):
     """跑完整個 loader。回傳 dict：有給 criterion 就含 loss，另含 metrics.py 的所有指標。
 
     max_images > 0 時，物件層級的指標只算前 max_images 張（訓練中途省時間用），
     損失還是算全部。
+    ms：多尺度合併的設定（MS_DEFAULT 那些鍵）；None 或 ms_scale=0 表示不用。
     """
+    use_ms = bool(ms and ms.get("ms_scale"))
     model.eval()
     ev = Evaluator()
     loss_sum, loss_n, seen, saved = 0.0, 0, 0, 0
@@ -82,11 +108,12 @@ def evaluate(model, loader, mode, device, pp, criterion=None, max_images=0, amp=
         if max_images and seen >= max_images:
             continue
         prob = torch.sigmoid(logits.float()).cpu().numpy()
+        prob2 = forward_probs(model, x, ms["ms_scale"], amp).cpu().numpy() if use_ms else None
         inst = batch["inst"].numpy()
         for i in range(len(x)):
             if max_images and seen >= max_images:
                 break
-            lab = labels_for(prob[i], mode, pp, inst[i].shape)
+            lab = labels_ms(prob[i], prob2[i] if use_ms else None, mode, pp, ms, inst[i].shape)
             ev.update(inst[i], lab)
             if vis_dir and saved < vis_n and lab.shape == prob[i].shape[-2:]:
                 raw = loader.dataset.load_raw(seen)[0]
@@ -101,10 +128,11 @@ def evaluate(model, loader, mode, device, pp, criterion=None, max_images=0, amp=
 
 
 @torch.no_grad()
-def measure_time(model, dataset, mode, device, pp, n=200, warmup=10, amp=True):
+def measure_time(model, dataset, mode, device, pp, n=200, warmup=10, amp=True, ms=None):
     """一次一張，分開量「模型」和「後處理」各花多久（毫秒）。
 
     模型時間含 sigmoid；後處理時間含「搬到 CPU、分出物件、取出輪廓」。
+    多尺度合併時，模型時間含兩次推論，後處理含兩次分物件＋合併。
     另外記錄輸出要存多少數字：輪廓要存的點數，對上遮罩要存的前景像素數。
     """
     model.eval()
@@ -116,10 +144,12 @@ def measure_time(model, dataset, mode, device, pp, n=200, warmup=10, amp=True):
         t0 = time.perf_counter()
         with torch.autocast(device.type, enabled=amp and device.type == "cuda"):
             prob = torch.sigmoid(model(x).float())
+        prob2 = forward_probs(model, x, ms["ms_scale"], amp) if (ms and ms.get("ms_scale")) else None
         sync()
         t1 = time.perf_counter()
         p = prob[0].cpu().numpy()
-        lab = labels_for(p, mode, pp, p.shape[-2:])  # 計時不含縮回 512，只放大面積門檻
+        p2 = prob2[0].cpu().numpy() if prob2 is not None else None
+        lab = labels_ms(p, p2, mode, pp, ms, p.shape[-2:])  # 計時不含縮回 512，只放大面積門檻
         contours = extract_contours(lab)
         t2 = time.perf_counter()
         if i >= warmup:
@@ -187,6 +217,51 @@ def tune_postprocess(model, dataset, mode, device, pp, n=500, amp=True, verbose=
     return best, rows
 
 
+@torch.no_grad()
+def tune_multiscale(model, dataset, mode, device, pp, scale, n=500, amp=True, verbose=True):
+    """只用驗證集前 n 張，固定原尺寸的後處理門檻 pp，試多尺度合併的三個設定，回傳 PQ 最高的那組。
+
+    格點：放大版的種子最小面積 ms_seed（4、16、64）× 小物件面積上限 ms_area（256、1024、4096）
+         × 要不要挖開大物件 ms_carve（0、1），共 18 組。另外記一列「不合併」當對照。
+    """
+    model.eval()
+    lab1s, lab2s, insts = [], {m: [] for m in (4, 16, 64)}, []
+    for i in range(min(n, len(dataset))):
+        item = dataset[i]
+        x = item["image"][None].to(device)
+        p1 = forward_probs(model, x, 1.0, amp)[0].cpu().numpy()
+        p2 = forward_probs(model, x, scale, amp)[0].cpu().numpy()
+        inst = item["inst"].numpy()
+        insts.append(inst)
+        lab1s.append(labels_for(p1, mode, pp, inst.shape).astype(np.uint16))
+        for m in lab2s:
+            lab2s[m].append(labels_for(p2, mode, dict(pp, min_seed=m), inst.shape).astype(np.uint16))
+    rows = []
+
+    def score(make):
+        ev = Evaluator()
+        for k, inst in enumerate(insts):
+            ev.update(inst, make(k))
+        s_ = ev.summary()
+        return dict(PQ=s_["PQ"], F1=s_["F1@0.5"], R_small=s_["R@0.5_small"], mIoU_obj=s_["mIoU_obj"],
+                    count_mae=s_["count_mae"])
+
+    base = dict(ms_scale=0.0, **score(lambda k: lab1s[k].astype(np.int32)))
+    rows.append(base)
+    if verbose:
+        print("   不合併", {k: round(v, 4) for k, v in base.items()}, flush=True)
+    for m in (4, 16, 64):
+        for a in (256, 1024, 4096):
+            for c in (0, 1):
+                r = dict(ms_scale=scale, ms_seed=m, ms_area=a, ms_carve=c,
+                         **score(lambda k: merge_scales(lab1s[k], lab2s[m][k], a, bool(c), pp["min_area"])))
+                rows.append(r)
+                if verbose:
+                    print("  ", {k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()}, flush=True)
+    best = max(rows[1:], key=lambda r: r["PQ"])
+    return {k: best[k] for k in MS_DEFAULT}, rows
+
+
 SHOW = ["PQ", "F1@0.5", "P@0.5", "R@0.5", "SQ", "F1@0.75", "fgIoU", "mIoU_largest", "mIoU_obj", "bF1",
         "count_mae", "count_acc", "count_bias", "count_mae_touch", "count_mae_apart",
         "R@0.5_small", "R@0.5_medium", "R@0.5_large"]
@@ -217,7 +292,14 @@ def main(argv=None):
     ap.add_argument("--use_tuned", action="store_true", help="使用之前調好的 pp_tuned.json")
     ap.add_argument("--holdout", type=int, default=-1,
                     help="驗證集報分時跳過前幾張（預設 = --tune 的張數，避免用調參的圖報分）")
-    ap.add_argument("--tag", default="", help="輸出檔名加的標記，例如 ws（region＋分水嶺）")
+    ap.add_argument("--tag", default="", help="輸出檔名加的標記，例如 ws（region＋分水嶺）、ms（多尺度合併）")
+    # 12/19 多尺度推論合併（multiscale.py）
+    ap.add_argument("--ms_scale", type=float, default=0.0, help="放大幾倍再推論一次，和原尺寸合併（0 = 不用）")
+    ap.add_argument("--ms_seed", type=int, default=None, help="放大版的種子最小面積（512 的像素數）")
+    ap.add_argument("--ms_area", type=int, default=None, help="放大版裡小於這個面積的物件才補進來")
+    ap.add_argument("--ms_carve", type=int, default=None, choices=[0, 1], help="1 = 小物件可以挖開原尺寸的大物件")
+    ap.add_argument("--tune_ms", type=int, default=0,
+                    help="用驗證集前幾張調多尺度合併的設定（原尺寸門檻用 pp_tuned.json，要搭配 --use_tuned）")
     for k, v in PP_DEFAULT.items():
         ap.add_argument(f"--{k}", type=type(v), default=None)
     args = ap.parse_args(argv)
@@ -241,11 +323,31 @@ def main(argv=None):
             json.dump({"best": best, "grid": rows}, f, indent=2)
         pp.update(best)
     elif args.use_tuned:
+        if args.ms_scale and not os.path.exists(tuned_path):  # 多尺度合併沿用原尺寸調好的門檻
+            tuned_path = os.path.join(out_dir, "pp_tuned.json")
         pp.update(json.load(open(tuned_path, encoding="utf-8"))["best"])
     pp.update({k: getattr(args, k) for k in PP_DEFAULT if getattr(args, k) is not None})
     print("後處理設定", pp)
 
-    holdout = args.holdout if args.holdout >= 0 else (args.tune or cfg.get("val_metric_n", 0))
+    ms = None
+    if args.ms_scale:
+        ms = dict(MS_DEFAULT, ms_scale=args.ms_scale)
+        ms_path = os.path.join(out_dir, f"ms_tuned{tag}.json")
+        if args.tune_ms:
+            print(f"用驗證集前 {args.tune_ms} 張調多尺度合併（放大 {args.ms_scale} 倍）：")
+            val_ds = CocoCache(args.data_root, "val", cfg["neigh"], cfg["bd_width"], **cache_kw)
+            best_ms, ms_rows = tune_multiscale(model, val_ds, cfg["mode"], device, pp, args.ms_scale, args.tune_ms)
+            with open(ms_path, "w", encoding="utf-8") as f:
+                json.dump({"best": best_ms, "grid": ms_rows}, f, indent=2)
+            ms.update(best_ms)
+        elif os.path.exists(ms_path):
+            ms.update(json.load(open(ms_path, encoding="utf-8"))["best"])
+        for k in ("ms_seed", "ms_area", "ms_carve"):
+            if getattr(args, k) is not None:
+                ms[k] = getattr(args, k)
+        print("多尺度合併設定", ms)
+
+    holdout = args.holdout if args.holdout >= 0 else (args.tune or args.tune_ms or cfg.get("val_metric_n", 0))
     results = {}
     for split in args.split:
         skip = holdout if split == "val" else 0
@@ -256,10 +358,12 @@ def main(argv=None):
         vis_dir = os.path.join(out_dir, f"vis_{split}{tag}") if args.vis else None
         if vis_dir:
             os.makedirs(vis_dir, exist_ok=True)
-        m = evaluate(model, dl, cfg["mode"], device, pp, vis_dir=vis_dir, vis_n=args.vis)
+        m = evaluate(model, dl, cfg["mode"], device, pp, vis_dir=vis_dir, vis_n=args.vis, ms=ms)
         if args.time_n:
-            m.update(measure_time(model, ds, cfg["mode"], device, pp, args.time_n))
+            m.update(measure_time(model, ds, cfg["mode"], device, pp, args.time_n, ms=ms))
         m["pp"] = pp
+        if ms:
+            m["ms"] = ms
         m["skipped_first"] = skip
         print_metrics(split, m)
         results[split] = m

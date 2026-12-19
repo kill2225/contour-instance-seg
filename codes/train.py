@@ -24,7 +24,7 @@ import time
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import ConcatDataset, DataLoader
 
 from dataset import CocoCache
 from eval import PP_DEFAULT, evaluate
@@ -63,6 +63,8 @@ def get_args(argv=None):
     ap.add_argument("--size_wmax", type=float, default=10.0, help="小物件加權的上限")
     ap.add_argument("--contact_w0", type=float, default=0.0, help="相黏處加權的 w0（U-Net 用 10；0 = 不用）")
     ap.add_argument("--contact_sigma", type=float, default=5.0, help="相黏處加權的 σ（像素）")
+    ap.add_argument("--extra_train", action="store_true",
+                    help="訓練集加上 train_extra（再 2 萬張，共 3 萬張；先跑 prepare_data.py --only train_extra）")
     ap.add_argument("--limit_train", type=int, default=0, help="只用前幾張訓練（小量測試用）")
     ap.add_argument("--limit_val", type=int, default=0)
     ap.add_argument("--val_metric_n", type=int, default=500, help="每輪用幾張驗證圖算物件指標")
@@ -101,6 +103,11 @@ def main(argv=None):
     train_ds = CocoCache(args.data_root, "train", args.neigh, args.bd_width, train=True, limit=args.limit_train,
                          aug=args.aug, cache=args.cache, size_w=args.size_w, size_wmax=args.size_wmax,
                          contact_w0=args.contact_w0, contact_sigma=args.contact_sigma)
+    if args.extra_train:  # 12/19：加大訓練集，train（1 萬）＋ train_extra（2 萬）
+        extra_ds = CocoCache(args.data_root, "train_extra", args.neigh, args.bd_width, train=True,
+                             aug=args.aug, cache=args.cache, size_w=args.size_w, size_wmax=args.size_wmax,
+                             contact_w0=args.contact_w0, contact_sigma=args.contact_sigma)
+        train_ds = ConcatDataset([train_ds, extra_ds])
     # 驗證集的損失不加權（各模型才比得了），標註一律用 512 的
     val_ds = CocoCache(args.data_root, "val", args.neigh, args.bd_width, limit=args.limit_val,
                        cache=args.cache, gt_cache="cache")

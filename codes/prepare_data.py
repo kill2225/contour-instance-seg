@@ -17,6 +17,13 @@
     <root>/cache/<split>/<id>.jpg、<id>.png              512x512 的圖和物件編號圖
     <root>/meta_<split>.json                            每張圖有幾個物件等統計
 
+加大訓練集（12/19）：
+    python prepare_data.py --root D:/dip_final/data --only train_extra --n_extra 20000
+    從 train2017 再抽 2 萬張，和 train、val 都不重複，放在 cache/train_extra。
+    抽法：沿用當初切 train／val 的同一個洗牌順序，train 是第 1～10,000 張、val 是第 10,001～12,000 張，
+    train_extra 就接著取第 12,001～32,000 張。清單存成 splits/train_extra.txt。
+    train.py 加 --extra_train 就會把 train 和 train_extra 合起來訓練（3 萬張）。
+
 640 解析度版（12/18 小物件實驗）：
     python prepare_data.py --root D:/dip_final/data --size 640 --min_area 100 --cache_name cache640 --only train val
     原圖已經下載過就不會重抓；min_area 照面積比例放大（64 × (640/512)² = 100），不計分的物件和 512 版一樣。
@@ -37,7 +44,7 @@ from dataset import build_instance_map, imread, imwrite
 ANN_URL = "http://images.cocodataset.org/annotations/annotations_trainval2017.zip"
 IMG_URL = "http://images.cocodataset.org/{sub}/{name}"
 HERE = os.path.dirname(os.path.abspath(__file__))
-SUBSET = {"train": "train2017", "val": "train2017", "test": "val2017"}
+SUBSET = {"train": "train2017", "val": "train2017", "test": "val2017", "train_extra": "train2017"}
 
 
 def download(url, dst, retries=3):
@@ -110,6 +117,25 @@ def choose_splits(args, tr_images, tr_anns, va_images, va_anns):
     return splits
 
 
+def choose_extra(args, tr_images, tr_anns, splits):
+    """接著當初的洗牌順序，再取 n_extra 張，和 train、val 都不重複。"""
+    path = os.path.join(args.splits, "train_extra.txt")
+    if os.path.exists(path):
+        print("沿用已有的清單", path)
+        return [int(x) for x in open(path).read().split()]
+    ids = sorted(i for i in tr_images if usable(tr_anns.get(i, [])))
+    random.Random(args.seed).shuffle(ids)
+    n_tr, n_va = len(splits["train"]), len(splits["val"])
+    # 確認洗牌順序和當初一樣：前 n_tr 張正好是 train、接著 n_va 張正好是 val
+    assert sorted(ids[:n_tr]) == splits["train"], "洗牌順序和當初不同，train 對不上"
+    assert sorted(ids[n_tr:n_tr + n_va]) == splits["val"], "洗牌順序和當初不同，val 對不上"
+    extra = sorted(ids[n_tr + n_va:n_tr + n_va + args.n_extra])
+    assert not set(extra) & (set(splits["train"]) | set(splits["val"]))
+    with open(path, "w") as f:
+        f.write("\n".join(map(str, extra)) + "\n")
+    return extra
+
+
 def process(root, split, ids, images, anns, size, min_area, threads, cache_name="cache"):
     img_dir = os.path.join(root, "images", split)
     cache_dir = os.path.join(root, cache_name, split)
@@ -160,13 +186,14 @@ def main():
     ap.add_argument("--n_train", type=int, default=10000)
     ap.add_argument("--n_val", type=int, default=2000)
     ap.add_argument("--n_test", type=int, default=0, help="0 = val2017 全部")
+    ap.add_argument("--n_extra", type=int, default=20000, help="train_extra 要再抽幾張（12/19 加大訓練集）")
     ap.add_argument("--size", type=int, default=512)
     ap.add_argument("--min_area", type=int, default=64, help="縮圖後小於這個像素數的物件不計分")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--resplit", action="store_true", help="忽略已有的清單，重新抽")
     ap.add_argument("--cache_name", default="cache", help="快取資料夾名稱（640 版用 cache640）")
-    ap.add_argument("--only", nargs="+", default=["train", "val", "test"], choices=["train", "val", "test"])
+    ap.add_argument("--only", nargs="+", default=["train", "val", "test"], choices=["train", "val", "test", "train_extra"])
     args = ap.parse_args()
 
     os.makedirs(args.root, exist_ok=True)
@@ -174,6 +201,8 @@ def main():
     tr_images, tr_anns = load_coco(os.path.join(ann_dir, "instances_train2017.json"))
     va_images, va_anns = load_coco(os.path.join(ann_dir, "instances_val2017.json"))
     splits = choose_splits(args, tr_images, tr_anns, va_images, va_anns)
+    if "train_extra" in args.only:
+        splits["train_extra"] = choose_extra(args, tr_images, tr_anns, splits)
     for s in args.only:
         images, anns = (va_images, va_anns) if s == "test" else (tr_images, tr_anns)
         process(args.root, s, splits[s], images, anns, args.size, args.min_area, args.threads, args.cache_name)
